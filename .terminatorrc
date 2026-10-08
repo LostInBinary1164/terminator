@@ -1,0 +1,27 @@
+# Terminator Configuration File (~/.terminatorrc)
+# Format: ACTION_NAME=Combo
+# Valid modifiers: Ctrl, Shift, Alt
+# Actions:
+#   MOVE_LEFT, MOVE_RIGHT, MOVE_HOME, MOVE_END
+#   HIST_UP, HIST_DOWN, DEL_TO_START, DEL_TO_END, DEL_PREV_WORD
+#   CLEAR_SCREEN, EOF_OR_EXIT, COPY, PASTE, HIST_SEARCH
+#   NEW_TAB, CLOSE_TAB, NEXT_TAB, PREV_TAB
+
+MOVE_LEFT=Left
+MOVE_RIGHT=Right
+MOVE_HOME=Ctrl+A
+MOVE_END=Ctrl+E
+HIST_UP=Up
+HIST_DOWN=Down
+DEL_TO_START=Ctrl+U
+DEL_TO_END=Ctrl+K
+DEL_PREV_WORD=Ctrl+W
+CLEAR_SCREEN=Ctrl+L
+EOF_OR_EXIT=Ctrl+D
+COPY=Ctrl+Shift+C
+PASTE=Ctrl+Shift+V
+HIST_SEARCH=Ctrl+R
+NEW_TAB=Ctrl+Shift+T
+CLOSE_TAB=Ctrl+Shift+W
+NEXT_TAB=Ctrl+Tab
+PREV_TAB=Ctrl+Shift+Tab

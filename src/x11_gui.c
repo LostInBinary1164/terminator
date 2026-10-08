@@ -1,0 +1,867 @@
+#include "x11_gui.h"
+#include "config.h"
+#include "history.h"
+#include "shell.h"
+
+Gui g_gui;
+
+static unsigned long parse_color(Display *dpy, int screen, const char *hex) {
+    XColor col;
+    Colormap cm = DefaultColormap(dpy, screen);
+    if (XParseColor(dpy, cm, hex, &col) && XAllocColor(dpy, cm, &col)) {
+        return col.pixel;
+    }
+    return (hex[1] == '0' || hex[1] == '1') ? BlackPixel(dpy, screen) : WhitePixel(dpy, screen);
+}
+
+static void update_backbuffer(void) {
+    if (g_gui.backbuffer) {
+        XFreePixmap(g_gui.dpy, g_gui.backbuffer);
+    }
+    g_gui.backbuffer = XCreatePixmap(g_gui.dpy, g_gui.win, g_gui.win_width, g_gui.win_height,
+                                     DefaultDepth(g_gui.dpy, g_gui.screen));
+}
+
+bool gui_init(ExecMode mode) {
+    memset(&g_gui, 0, sizeof(Gui));
+    g_gui.exec_mode = mode;
+    g_gui.win_width = 860;
+    g_gui.win_height = 540;
+    g_gui.next_tab_id = 1;
+    g_gui.running = true;
+
+    g_gui.dpy = XOpenDisplay(NULL);
+    if (!g_gui.dpy) {
+        fprintf(stderr, "terminator: cannot open X11 display\n");
+        return false;
+    }
+
+    g_gui.screen = DefaultScreen(g_gui.dpy);
+
+    /* Setup modern theme colors */
+    g_gui.col_bg         = parse_color(g_gui.dpy, g_gui.screen, "#1e1e2e");
+    g_gui.col_fg         = parse_color(g_gui.dpy, g_gui.screen, "#cdd6f4");
+    g_gui.col_prompt     = parse_color(g_gui.dpy, g_gui.screen, "#a6e3a1");
+    g_gui.col_tab_bg     = parse_color(g_gui.dpy, g_gui.screen, "#181825");
+    g_gui.col_tab_active = parse_color(g_gui.dpy, g_gui.screen, "#313244");
+    g_gui.col_tab_text   = parse_color(g_gui.dpy, g_gui.screen, "#a6adc8");
+    g_gui.col_tab_border = parse_color(g_gui.dpy, g_gui.screen, "#45475a");
+    g_gui.col_cursor     = parse_color(g_gui.dpy, g_gui.screen, "#f5e0dc");
+    g_gui.col_highlight  = parse_color(g_gui.dpy, g_gui.screen, "#89b4fa");
+
+    /* Create main window */
+    g_gui.win = XCreateSimpleWindow(
+        g_gui.dpy,
+        RootWindow(g_gui.dpy, g_gui.screen),
+        100, 100,
+        g_gui.win_width, g_gui.win_height,
+        1,
+        g_gui.col_tab_border,
+        g_gui.col_bg
+    );
+
+    /* Set window title and properties */
+    XStoreName(g_gui.dpy, g_gui.win, "Terminator");
+    XClassHint class_hint = { "terminator", "Terminator" };
+    XSetClassHint(g_gui.dpy, g_gui.win, &class_hint);
+
+    /* Select input events */
+    XSelectInput(g_gui.dpy, g_gui.win,
+                 ExposureMask | KeyPressMask | ButtonPressMask |
+                 StructureNotifyMask | FocusChangeMask);
+
+    /* Load font */
+    g_gui.font = XLoadQueryFont(g_gui.dpy, "fixed");
+    if (!g_gui.font) {
+        g_gui.font = XLoadQueryFont(g_gui.dpy, "9x15");
+    }
+    if (!g_gui.font) {
+        g_gui.font = XLoadQueryFont(g_gui.dpy, "*");
+    }
+
+    if (g_gui.font) {
+        g_gui.font_ascent = g_gui.font->ascent;
+        g_gui.char_height = g_gui.font->ascent + g_gui.font->descent + 3;
+        g_gui.char_width = XTextWidth(g_gui.font, "W", 1);
+        if (g_gui.char_width <= 0) g_gui.char_width = 8;
+    } else {
+        g_gui.font_ascent = 12;
+        g_gui.char_height = 16;
+        g_gui.char_width = 8;
+    }
+
+    g_gui.tab_bar_height = g_gui.char_height + 12;
+
+    /* Graphics Context */
+    g_gui.gc = XCreateGC(g_gui.dpy, g_gui.win, 0, NULL);
+    if (g_gui.font) {
+        XSetFont(g_gui.dpy, g_gui.gc, g_gui.font->fid);
+    }
+
+    /* Atoms for clipboard */
+    g_gui.atom_clipboard = XInternAtom(g_gui.dpy, "CLIPBOARD", False);
+    g_gui.atom_targets = XInternAtom(g_gui.dpy, "TARGETS", False);
+    g_gui.atom_utf8_string = XInternAtom(g_gui.dpy, "UTF8_STRING", False);
+
+    /* Map window and create off-screen pixmap */
+    XMapWindow(g_gui.dpy, g_gui.win);
+    update_backbuffer();
+
+    /* Create initial tab */
+    gui_new_tab();
+
+    return true;
+}
+
+void gui_new_tab(void) {
+    if (g_gui.tab_count >= MAX_TABS) return;
+
+    const char *initial_cwd = NULL;
+    if (g_gui.tab_count > 0 && g_gui.tabs[g_gui.active_tab_idx]) {
+        initial_cwd = g_gui.tabs[g_gui.active_tab_idx]->cwd;
+    }
+
+    Tab *tab = tab_create(g_gui.next_tab_id++, g_gui.exec_mode, initial_cwd);
+    if (!tab) return;
+
+    g_gui.tabs[g_gui.tab_count] = tab;
+    g_gui.active_tab_idx = g_gui.tab_count;
+    g_gui.tab_count++;
+
+    gui_redraw();
+}
+
+void gui_close_tab(int idx) {
+    if (idx < 0 || idx >= g_gui.tab_count) return;
+
+    tab_destroy(g_gui.tabs[idx], g_gui.exec_mode);
+
+    for (int i = idx; i < g_gui.tab_count - 1; i++) {
+        g_gui.tabs[i] = g_gui.tabs[i + 1];
+    }
+    g_gui.tab_count--;
+
+    if (g_gui.tab_count == 0) {
+        g_gui.running = false;
+        return;
+    }
+
+    if (g_gui.active_tab_idx >= g_gui.tab_count) {
+        g_gui.active_tab_idx = g_gui.tab_count - 1;
+    }
+
+    gui_redraw();
+}
+
+void gui_switch_tab(int idx) {
+    if (idx >= 0 && idx < g_gui.tab_count) {
+        g_gui.active_tab_idx = idx;
+        gui_redraw();
+    }
+}
+
+void gui_copy_selection(const char *text) {
+    if (!text) return;
+    strncpy(g_gui.clipboard_buffer, text, sizeof(g_gui.clipboard_buffer) - 1);
+    g_gui.clipboard_buffer[sizeof(g_gui.clipboard_buffer) - 1] = '\0';
+
+    XSetSelectionOwner(g_gui.dpy, XA_PRIMARY, g_gui.win, CurrentTime);
+    XSetSelectionOwner(g_gui.dpy, g_gui.atom_clipboard, g_gui.win, CurrentTime);
+}
+
+void gui_paste_clipboard(void) {
+    if (g_gui.active_tab_idx < 0 || g_gui.active_tab_idx >= g_gui.tab_count) return;
+    Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
+    if (!tab) return;
+
+    const char *text = g_gui.clipboard_buffer;
+    if (!text || text[0] == '\0') return;
+
+    size_t plen = strlen(text);
+    size_t cur_len = strlen(tab->input_line);
+
+    if (cur_len + plen < sizeof(tab->input_line) - 1) {
+        memmove(tab->input_line + tab->cursor_pos + plen,
+                tab->input_line + tab->cursor_pos,
+                cur_len - tab->cursor_pos + 1);
+        memcpy(tab->input_line + tab->cursor_pos, text, plen);
+        tab->cursor_pos += plen;
+        gui_redraw();
+    }
+}
+
+static void draw_tab_bar(void) {
+    /* Fill tab bar background */
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_bg);
+    XFillRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 0, 0, g_gui.win_width, g_gui.tab_bar_height);
+
+    /* Bottom divider line */
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_border);
+    XDrawLine(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 0, g_gui.tab_bar_height - 1, g_gui.win_width, g_gui.tab_bar_height - 1);
+
+    int cur_x = 8;
+    int tab_y = 4;
+    int tab_h = g_gui.tab_bar_height - 8;
+
+    for (int i = 0; i < g_gui.tab_count; i++) {
+        Tab *t = g_gui.tabs[i];
+        char label[160];
+        snprintf(label, sizeof(label), "[ %s ]", t->title);
+        int text_w = XTextWidth(g_gui.font, label, strlen(label));
+        int tab_w = text_w + 32; /* space for close x */
+
+        if (i == g_gui.active_tab_idx) {
+            XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_active);
+            XFillRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x, tab_y, tab_w, tab_h);
+
+            XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_highlight);
+            XDrawRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x, tab_y, tab_w, tab_h);
+            XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x + 8, tab_y + g_gui.font_ascent + 2, label, strlen(label));
+
+            /* Close icon [x] */
+            XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_text);
+            XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x + tab_w - 18, tab_y + g_gui.font_ascent + 2, "x", 1);
+        } else {
+            XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_bg);
+            XFillRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x, tab_y, tab_w, tab_h);
+
+            XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_border);
+            XDrawRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x, tab_y, tab_w, tab_h);
+
+            XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_text);
+            XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x + 8, tab_y + g_gui.font_ascent + 2, label, strlen(label));
+
+            /* Close icon */
+            XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x + tab_w - 18, tab_y + g_gui.font_ascent + 2, "x", 1);
+        }
+
+        cur_x += tab_w + 6;
+    }
+
+    /* Draw [ + ] button */
+    int plus_w = 32;
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_border);
+    XDrawRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x, tab_y, plus_w, tab_h);
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_text);
+    XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x + 10, tab_y + g_gui.font_ascent + 2, "+", 1);
+}
+
+void gui_redraw(void) {
+    if (!g_gui.backbuffer) return;
+
+    /* Clear main area with background color */
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_bg);
+    XFillRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 0, 0, g_gui.win_width, g_gui.win_height);
+
+    draw_tab_bar();
+
+    if (g_gui.active_tab_idx < 0 || g_gui.active_tab_idx >= g_gui.tab_count) {
+        XCopyArea(g_gui.dpy, g_gui.backbuffer, g_gui.win, g_gui.gc, 0, 0, g_gui.win_width, g_gui.win_height, 0, 0);
+        XFlush(g_gui.dpy);
+        return;
+    }
+
+    Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
+    tab_update_title(tab);
+
+    int text_top = g_gui.tab_bar_height + 8;
+    int available_height = g_gui.win_height - text_top - 10;
+    int visible_rows = available_height / g_gui.char_height;
+    if (visible_rows < 2) visible_rows = 2;
+
+    int prompt_lines = 1;
+    if (tab->autocomplete.is_selecting) prompt_lines++;
+    int hist_visible_rows = visible_rows - prompt_lines;
+
+    /* Render scrollback lines */
+    int total_lines = tab->line_count;
+    int start_line = total_lines - hist_visible_rows - tab->scroll_offset;
+    if (start_line < 0) start_line = 0;
+    int end_line = start_line + hist_visible_rows;
+    if (end_line > total_lines) end_line = total_lines;
+
+    int draw_y = text_top + g_gui.font_ascent;
+
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_fg);
+    for (int i = start_line; i < end_line; i++) {
+        if (tab->lines[i]) {
+            XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y, tab->lines[i], strlen(tab->lines[i]));
+        }
+        draw_y += g_gui.char_height;
+    }
+
+    /* Draw autocomplete suggestions if active */
+    if (tab->autocomplete.is_selecting) {
+        char hint_buf[512] = {0};
+        for (int i = 0; i < tab->autocomplete.match_count && i < 9; i++) {
+            char item[64];
+            snprintf(item, sizeof(item), "%d. %s  ", i + 1, tab->autocomplete.matches[i]);
+            strncat(hint_buf, item, sizeof(hint_buf) - strlen(hint_buf) - 1);
+        }
+        strncat(hint_buf, "<- press number", sizeof(hint_buf) - strlen(hint_buf) - 1);
+
+        XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_highlight);
+        XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y, hint_buf, strlen(hint_buf));
+        draw_y += g_gui.char_height;
+    }
+
+    /* Draw prompt and input line */
+    char prompt[128];
+    if (tab->in_hist_search) {
+        snprintf(prompt, sizeof(prompt), "Enter search term: ");
+    } else if (tab->in_multiline) {
+        snprintf(prompt, sizeof(prompt), "> ");
+    } else {
+        const char *user = getenv("USER");
+        snprintf(prompt, sizeof(prompt), "%s@terminator> ", user ? user : "user");
+    }
+
+    int prompt_w = XTextWidth(g_gui.font, prompt, strlen(prompt));
+
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_prompt);
+    XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y, prompt, strlen(prompt));
+
+    const char *input_str = tab->in_hist_search ? tab->hist_search_term : tab->input_line;
+    int cursor = tab->in_hist_search ? tab->hist_search_cursor : tab->cursor_pos;
+
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_fg);
+    XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10 + prompt_w, draw_y, input_str, strlen(input_str));
+
+    /* Draw cursor */
+    int cursor_offset = XTextWidth(g_gui.font, input_str, cursor);
+    int cursor_x = 10 + prompt_w + cursor_offset;
+    int cursor_y = draw_y - g_gui.font_ascent;
+
+    XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_cursor);
+    XFillRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cursor_x, cursor_y, g_gui.char_width, g_gui.char_height);
+
+    /* Draw character under cursor inverted */
+    if (cursor < (int)strlen(input_str)) {
+        XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_bg);
+        XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cursor_x, draw_y, &input_str[cursor], 1);
+    }
+
+    /* Flip backbuffer to screen */
+    XCopyArea(g_gui.dpy, g_gui.backbuffer, g_gui.win, g_gui.gc, 0, 0, g_gui.win_width, g_gui.win_height, 0, 0);
+    XFlush(g_gui.dpy);
+}
+
+static void handle_click(int x, int y, int button) {
+    if (y < g_gui.tab_bar_height) {
+        int cur_x = 8;
+
+        for (int i = 0; i < g_gui.tab_count; i++) {
+            Tab *t = g_gui.tabs[i];
+            char label[160];
+            snprintf(label, sizeof(label), "[ %s ]", t->title);
+            int tab_w = XTextWidth(g_gui.font, label, strlen(label)) + 32;
+
+            if (x >= cur_x && x < cur_x + tab_w) {
+                if (button == Button1) {
+                    /* Check close x click */
+                    if (x >= cur_x + tab_w - 22) {
+                        gui_close_tab(i);
+                    } else {
+                        gui_switch_tab(i);
+                    }
+                    return;
+                } else if (button == Button2) {
+                    /* Middle click closes tab */
+                    gui_close_tab(i);
+                    return;
+                }
+            }
+            cur_x += tab_w + 6;
+        }
+
+        /* Check [ + ] button click */
+        if (x >= cur_x && x <= cur_x + 32 && button == Button1) {
+            gui_new_tab();
+            return;
+        }
+    } else {
+        /* Terminal body click or scroll */
+        if (g_gui.active_tab_idx >= 0 && g_gui.active_tab_idx < g_gui.tab_count) {
+            Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
+            if (button == Button4) {
+                /* Scroll up */
+                if (tab->scroll_offset + 3 < tab->line_count) {
+                    tab->scroll_offset += 3;
+                    gui_redraw();
+                }
+            } else if (button == Button5) {
+                /* Scroll down */
+                if (tab->scroll_offset > 0) {
+                    tab->scroll_offset = (tab->scroll_offset >= 3) ? tab->scroll_offset - 3 : 0;
+                    gui_redraw();
+                }
+            }
+        }
+    }
+}
+
+static void handle_enter_key(Tab *tab) {
+    if (tab->in_hist_search) {
+        char search_results[10][HIST_MAX_CMD_LEN];
+        int count = history_search(tab->hist_search_term, search_results, 10);
+
+        char prompt_line[512];
+        snprintf(prompt_line, sizeof(prompt_line), "Enter search term: %s", tab->hist_search_term);
+        tab_append_line(tab, prompt_line);
+
+        if (count > 0) {
+            for (int i = 0; i < count; i++) {
+                tab_append_line(tab, search_results[i]);
+            }
+        } else {
+            tab_append_line(tab, "No match for search term in history");
+        }
+
+        tab->in_hist_search = false;
+        tab->hist_search_term[0] = '\0';
+        tab->hist_search_cursor = 0;
+        tab->input_line[0] = '\0';
+        tab->cursor_pos = 0;
+        gui_redraw();
+        return;
+    }
+
+    /* Normal command execution or multiline continuation */
+    if (tab->in_multiline) {
+        strncat(tab->multiline_buf, "\n", sizeof(tab->multiline_buf) - strlen(tab->multiline_buf) - 1);
+        strncat(tab->multiline_buf, tab->input_line, sizeof(tab->multiline_buf) - strlen(tab->multiline_buf) - 1);
+
+        char echo_line[MAX_LINE_LEN + 16];
+        snprintf(echo_line, sizeof(echo_line), "> %s", tab->input_line);
+        tab_append_line(tab, echo_line);
+    } else {
+        strncpy(tab->multiline_buf, tab->input_line, sizeof(tab->multiline_buf) - 1);
+        tab->multiline_buf[sizeof(tab->multiline_buf) - 1] = '\0';
+
+        const char *user = getenv("USER");
+        char echo_line[MAX_LINE_LEN + 64];
+        snprintf(echo_line, sizeof(echo_line), "%s@terminator> %s", user ? user : "user", tab->input_line);
+        tab_append_line(tab, echo_line);
+    }
+
+    if (shell_is_line_incomplete(tab->multiline_buf)) {
+        tab->in_multiline = true;
+        tab->input_line[0] = '\0';
+        tab->cursor_pos = 0;
+        gui_redraw();
+        return;
+    }
+
+    /* Full command is ready */
+    char full_cmd[MAX_CMD_LEN];
+    strncpy(full_cmd, tab->multiline_buf, sizeof(full_cmd) - 1);
+    full_cmd[sizeof(full_cmd) - 1] = '\0';
+
+    history_add(full_cmd);
+
+    tab->in_multiline = false;
+    tab->multiline_buf[0] = '\0';
+    tab->input_line[0] = '\0';
+    tab->cursor_pos = 0;
+    tab->hist_browse_idx = -1;
+    tab->autocomplete.is_selecting = false;
+
+    /* Write command to tab pipe */
+    strncat(full_cmd, "\n", sizeof(full_cmd) - strlen(full_cmd) - 1);
+    tab_send_input(tab, full_cmd, strlen(full_cmd));
+
+    gui_redraw();
+}
+
+static void handle_keypress(XKeyEvent *ev) {
+    if (g_gui.active_tab_idx < 0 || g_gui.active_tab_idx >= g_gui.tab_count) return;
+    Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
+    if (!tab) return;
+
+    KeySym keysym = NoSymbol;
+    char str_buf[64] = {0};
+    int char_count = XLookupString(ev, str_buf, sizeof(str_buf) - 1, &keysym, NULL);
+
+    /* 1. Signals: Ctrl+C and Ctrl+Z */
+    if ((ev->state & ControlMask) && (keysym == XK_c || keysym == XK_C)) {
+        if (tab->fg_pid > 0) {
+            kill(-tab->fg_pid, SIGINT);
+        } else if (tab->multiwatch_cancel == 0) {
+            tab->multiwatch_cancel = 1;
+        }
+        tab->in_hist_search = false;
+        tab->in_multiline = false;
+        tab->multiline_buf[0] = '\0';
+        tab->input_line[0] = '\0';
+        tab->cursor_pos = 0;
+        tab->autocomplete.is_selecting = false;
+        tab_append_line(tab, "^C");
+        gui_redraw();
+        return;
+    }
+
+    if ((ev->state & ControlMask) && (keysym == XK_z || keysym == XK_Z)) {
+        if (tab->fg_pid > 0) {
+            kill(-tab->fg_pid, SIGTSTP);
+        }
+        gui_redraw();
+        return;
+    }
+
+    /* 2. Autocomplete number selection */
+    if (tab->autocomplete.is_selecting) {
+        if (char_count == 1 && str_buf[0] >= '1' && str_buf[0] <= '9') {
+            if (autocomplete_handle_key(&tab->autocomplete, str_buf[0], tab->input_line, &tab->cursor_pos)) {
+                gui_redraw();
+                return;
+            }
+        }
+        tab->autocomplete.is_selecting = false;
+    }
+
+    /* 3. Hotkeys lookup */
+    KeyAction action = config_lookup(keysym, ev->state);
+
+    if (action == ACTION_NEW_TAB) {
+        gui_new_tab();
+        return;
+    } else if (action == ACTION_CLOSE_TAB) {
+        gui_close_tab(g_gui.active_tab_idx);
+        return;
+    } else if (action == ACTION_NEXT_TAB) {
+        gui_switch_tab((g_gui.active_tab_idx + 1) % g_gui.tab_count);
+        return;
+    } else if (action == ACTION_PREV_TAB) {
+        gui_switch_tab((g_gui.active_tab_idx - 1 + g_gui.tab_count) % g_gui.tab_count);
+        return;
+    } else if (action == ACTION_COPY) {
+        gui_copy_selection(tab->input_line);
+        return;
+    } else if (action == ACTION_PASTE) {
+        gui_paste_clipboard();
+        return;
+    } else if (action == ACTION_HIST_SEARCH) {
+        tab->in_hist_search = true;
+        tab->hist_search_term[0] = '\0';
+        tab->hist_search_cursor = 0;
+        gui_redraw();
+        return;
+    } else if (action == ACTION_CLEAR_SCREEN) {
+        tab_clear_screen(tab);
+        gui_redraw();
+        return;
+    } else if (action == ACTION_EOF_OR_EXIT) {
+        if (strlen(tab->input_line) == 0) {
+            gui_close_tab(g_gui.active_tab_idx);
+        } else {
+            /* Delete char under cursor */
+            int len = strlen(tab->input_line);
+            if (tab->cursor_pos < len) {
+                memmove(tab->input_line + tab->cursor_pos, tab->input_line + tab->cursor_pos + 1, len - tab->cursor_pos);
+                gui_redraw();
+            }
+        }
+        return;
+    } else if (action == ACTION_MOVE_LEFT) {
+        if (tab->in_hist_search) {
+            if (tab->hist_search_cursor > 0) tab->hist_search_cursor--;
+        } else {
+            if (tab->cursor_pos > 0) tab->cursor_pos--;
+        }
+        gui_redraw();
+        return;
+    } else if (action == ACTION_MOVE_RIGHT) {
+        if (tab->in_hist_search) {
+            if (tab->hist_search_cursor < (int)strlen(tab->hist_search_term)) tab->hist_search_cursor++;
+        } else {
+            if (tab->cursor_pos < (int)strlen(tab->input_line)) tab->cursor_pos++;
+        }
+        gui_redraw();
+        return;
+    } else if (action == ACTION_MOVE_HOME) {
+        if (tab->in_hist_search) tab->hist_search_cursor = 0;
+        else tab->cursor_pos = 0;
+        gui_redraw();
+        return;
+    } else if (action == ACTION_MOVE_END) {
+        if (tab->in_hist_search) tab->hist_search_cursor = strlen(tab->hist_search_term);
+        else tab->cursor_pos = strlen(tab->input_line);
+        gui_redraw();
+        return;
+    } else if (action == ACTION_DEL_TO_START) {
+        if (tab->in_hist_search) {
+            tab->hist_search_term[0] = '\0';
+            tab->hist_search_cursor = 0;
+        } else {
+            memmove(tab->input_line, tab->input_line + tab->cursor_pos, strlen(tab->input_line) - tab->cursor_pos + 1);
+            tab->cursor_pos = 0;
+        }
+        gui_redraw();
+        return;
+    } else if (action == ACTION_DEL_TO_END) {
+        if (tab->in_hist_search) {
+            tab->hist_search_term[tab->hist_search_cursor] = '\0';
+        } else {
+            tab->input_line[tab->cursor_pos] = '\0';
+        }
+        gui_redraw();
+        return;
+    } else if (action == ACTION_DEL_PREV_WORD) {
+        if (!tab->in_hist_search && tab->cursor_pos > 0) {
+            int pos = tab->cursor_pos;
+            while (pos > 0 && isspace((unsigned char)tab->input_line[pos - 1])) pos--;
+            while (pos > 0 && !isspace((unsigned char)tab->input_line[pos - 1])) pos--;
+            memmove(tab->input_line + pos, tab->input_line + tab->cursor_pos, strlen(tab->input_line) - tab->cursor_pos + 1);
+            tab->cursor_pos = pos;
+            gui_redraw();
+        }
+        return;
+    } else if (action == ACTION_HIST_UP) {
+        int total = history_count();
+        if (total > 0) {
+            if (tab->hist_browse_idx == -1) {
+                strncpy(tab->saved_input, tab->input_line, sizeof(tab->saved_input) - 1);
+                tab->hist_browse_idx = total - 1;
+            } else if (tab->hist_browse_idx > 0) {
+                tab->hist_browse_idx--;
+            }
+            const char *h = history_get(tab->hist_browse_idx);
+            if (h) {
+                strncpy(tab->input_line, h, sizeof(tab->input_line) - 1);
+                tab->cursor_pos = strlen(tab->input_line);
+                gui_redraw();
+            }
+        }
+        return;
+    } else if (action == ACTION_HIST_DOWN) {
+        int total = history_count();
+        if (tab->hist_browse_idx != -1) {
+            tab->hist_browse_idx++;
+            if (tab->hist_browse_idx >= total) {
+                tab->hist_browse_idx = -1;
+                strncpy(tab->input_line, tab->saved_input, sizeof(tab->input_line) - 1);
+            } else {
+                const char *h = history_get(tab->hist_browse_idx);
+                if (h) {
+                    strncpy(tab->input_line, h, sizeof(tab->input_line) - 1);
+                }
+            }
+            tab->cursor_pos = strlen(tab->input_line);
+            gui_redraw();
+        }
+        return;
+    }
+
+    /* 4. Tab key (Autocomplete) */
+    if (keysym == XK_Tab) {
+        if (!tab->in_hist_search) {
+            char hint[512] = {0};
+            if (autocomplete_trigger(&tab->autocomplete, tab->cwd, tab->input_line, &tab->cursor_pos, hint, sizeof(hint))) {
+                gui_redraw();
+            }
+        }
+        return;
+    }
+
+    /* 5. Backspace */
+    if (keysym == XK_BackSpace) {
+        if (tab->in_hist_search) {
+            if (tab->hist_search_cursor > 0) {
+                int len = strlen(tab->hist_search_term);
+                memmove(tab->hist_search_term + tab->hist_search_cursor - 1,
+                        tab->hist_search_term + tab->hist_search_cursor,
+                        len - tab->hist_search_cursor + 1);
+                tab->hist_search_cursor--;
+                gui_redraw();
+            }
+        } else {
+            if (tab->cursor_pos > 0) {
+                int len = strlen(tab->input_line);
+                memmove(tab->input_line + tab->cursor_pos - 1,
+                        tab->input_line + tab->cursor_pos,
+                        len - tab->cursor_pos + 1);
+                tab->cursor_pos--;
+                gui_redraw();
+            }
+        }
+        return;
+    }
+
+    /* 6. Return / Enter */
+    if (keysym == XK_Return || keysym == XK_KP_Enter) {
+        handle_enter_key(tab);
+        return;
+    }
+
+    /* 7. Regular printable characters */
+    if (char_count > 0 && (unsigned char)str_buf[0] >= 32) {
+        if (tab->in_hist_search) {
+            size_t slen = strlen(tab->hist_search_term);
+            if (slen + char_count < sizeof(tab->hist_search_term) - 1) {
+                memmove(tab->hist_search_term + tab->hist_search_cursor + char_count,
+                        tab->hist_search_term + tab->hist_search_cursor,
+                        slen - tab->hist_search_cursor + 1);
+                memcpy(tab->hist_search_term + tab->hist_search_cursor, str_buf, char_count);
+                tab->hist_search_cursor += char_count;
+                gui_redraw();
+            }
+        } else {
+            size_t ilen = strlen(tab->input_line);
+            if (ilen + char_count < sizeof(tab->input_line) - 1) {
+                memmove(tab->input_line + tab->cursor_pos + char_count,
+                        tab->input_line + tab->cursor_pos,
+                        ilen - tab->cursor_pos + 1);
+                memcpy(tab->input_line + tab->cursor_pos, str_buf, char_count);
+                tab->cursor_pos += char_count;
+                gui_redraw();
+            }
+        }
+    }
+}
+
+void gui_run(void) {
+    int x11_fd = ConnectionNumber(g_gui.dpy);
+
+    while (g_gui.running) {
+        while (XPending(g_gui.dpy)) {
+            XEvent ev;
+            XNextEvent(g_gui.dpy, &ev);
+
+            switch (ev.type) {
+                case Expose:
+                    gui_redraw();
+                    break;
+                case ConfigureNotify:
+                    if (ev.xconfigure.width != g_gui.win_width || ev.xconfigure.height != g_gui.win_height) {
+                        g_gui.win_width = ev.xconfigure.width;
+                        g_gui.win_height = ev.xconfigure.height;
+                        update_backbuffer();
+                        gui_redraw();
+                    }
+                    break;
+                case ButtonPress:
+                    handle_click(ev.xbutton.x, ev.xbutton.y, ev.xbutton.button);
+                    break;
+                case KeyPress:
+                    handle_keypress(&ev.xkey);
+                    break;
+                case SelectionRequest: {
+                    XSelectionRequestEvent *req = &ev.xselectionrequest;
+                    XSelectionEvent reply;
+                    memset(&reply, 0, sizeof(reply));
+                    reply.type = SelectionNotify;
+                    reply.display = req->display;
+                    reply.requestor = req->requestor;
+                    reply.selection = req->selection;
+                    reply.target = req->target;
+                    reply.property = req->property;
+                    reply.time = req->time;
+
+                    if (req->target == XA_STRING || req->target == g_gui.atom_utf8_string) {
+                        XChangeProperty(g_gui.dpy, req->requestor, req->property,
+                                        req->target, 8, PropModeReplace,
+                                        (unsigned char *)g_gui.clipboard_buffer,
+                                        strlen(g_gui.clipboard_buffer));
+                    } else if (req->target == g_gui.atom_targets) {
+                        Atom targets[] = { XA_STRING, g_gui.atom_utf8_string };
+                        XChangeProperty(g_gui.dpy, req->requestor, req->property,
+                                        XA_ATOM, 32, PropModeReplace,
+                                        (unsigned char *)targets, 2);
+                    } else {
+                        reply.property = None;
+                    }
+                    XSendEvent(g_gui.dpy, req->requestor, False, 0, (XEvent *)&reply);
+                    break;
+                }
+                case DestroyNotify:
+                    g_gui.running = false;
+                    break;
+            }
+        }
+
+        /* Non-busy waiting: wait on X11 connection and tab pipes */
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(x11_fd, &rfds);
+        int max_fd = x11_fd;
+
+        for (int i = 0; i < g_gui.tab_count; i++) {
+            Tab *t = g_gui.tabs[i];
+            if (t && !t->is_closed && t->from_tab_pipe[0] >= 0) {
+                FD_SET(t->from_tab_pipe[0], &rfds);
+                if (t->from_tab_pipe[0] > max_fd) {
+                    max_fd = t->from_tab_pipe[0];
+                }
+            }
+        }
+
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 }; /* 20 ms */
+        int sel = select(max_fd + 1, &rfds, NULL, NULL, &tv);
+
+        bool need_redraw = false;
+
+        /* Read output from tab pipes */
+        for (int i = 0; i < g_gui.tab_count; i++) {
+            Tab *t = g_gui.tabs[i];
+            if (!t || t->is_closed) continue;
+
+            if (sel > 0 && FD_ISSET(t->from_tab_pipe[0], &rfds)) {
+                char buf[4096];
+                ssize_t n = read(t->from_tab_pipe[0], buf, sizeof(buf) - 1);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    char *sentinel = strchr(buf, '\x1E');
+                    if (sentinel) {
+                        *sentinel = '\0';
+                        tab_append_output(t, buf);
+                        if (sentinel + 1 < buf + n) {
+                            tab_append_output(t, sentinel + 1);
+                        }
+                    } else {
+                        tab_append_output(t, buf);
+                    }
+                    if (i == g_gui.active_tab_idx) {
+                        need_redraw = true;
+                    }
+                } else if (n == 0) {
+                    t->is_closed = true;
+                }
+            }
+        }
+
+        /* Clean up closed tabs */
+        for (int i = g_gui.tab_count - 1; i >= 0; i--) {
+            if (g_gui.tabs[i]->is_closed) {
+                gui_close_tab(i);
+                need_redraw = true;
+            }
+        }
+
+        if (need_redraw) {
+            gui_redraw();
+        }
+    }
+}
+
+void gui_cleanup(void) {
+    for (int i = 0; i < g_gui.tab_count; i++) {
+        tab_destroy(g_gui.tabs[i], g_gui.exec_mode);
+    }
+    g_gui.tab_count = 0;
+
+    if (g_gui.backbuffer) {
+        XFreePixmap(g_gui.dpy, g_gui.backbuffer);
+    }
+    if (g_gui.gc) {
+        XFreeGC(g_gui.dpy, g_gui.gc);
+    }
+    if (g_gui.font) {
+        XFreeFont(g_gui.dpy, g_gui.font);
+    }
+    if (g_gui.win) {
+        XDestroyWindow(g_gui.dpy, g_gui.win);
+    }
+    if (g_gui.dpy) {
+        XCloseDisplay(g_gui.dpy);
+    }
+}

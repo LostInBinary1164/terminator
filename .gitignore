@@ -1,0 +1,8 @@
+obj/
+terminator
+tests/unit_tests
+*.o
+.DS_Store
+*.swp
+*.dSYM/
+myprog

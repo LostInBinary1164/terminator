@@ -37,10 +37,8 @@ typedef struct Tab {
 
     /* Job control */
     JobList jobs;
-    pid_t fg_pid;
-
-    /* multiWatch */
-    volatile int multiwatch_cancel;
+    /* Foreground PID and multiWatch cancellation are shared with the GUI in process mode. */
+    struct TabControl *control;
 
     /* Script environment variables */
     ScriptContext script_ctx;
@@ -52,6 +50,11 @@ typedef struct Tab {
     int from_tab_pipe[2]; /* Tab writes [1] -> GUI reads [0] */
     bool is_closed;
 } Tab;
+
+typedef struct TabControl {
+    volatile sig_atomic_t fg_pid;
+    volatile sig_atomic_t multiwatch_cancel;
+} TabControl;
 
 Tab *tab_create(int id, ExecMode mode, const char *initial_cwd);
 void tab_destroy(Tab *tab, ExecMode mode);

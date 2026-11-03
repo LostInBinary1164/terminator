@@ -2,6 +2,7 @@
 
 #define MULTIWATCH_SEP "----------------------------------------------------\n"
 
+/* Parse the bracketed list of quoted commands used by multiWatch. */
 bool multiwatch_parse_syntax(const char *input, char commands[MAX_MULTIWATCH_CMDS][512], int *count) {
     if (!input || !commands || !count) return false;
     *count = 0;
@@ -62,6 +63,7 @@ typedef struct {
     time_t finished_at;
 } MultiwatchEntry;
 
+/* Start one monitored command and capture its output through a nonblocking pipe. */
 static void start_entry(MultiwatchEntry *e, const char *cwd) {
     int p[2];
     if (pipe(p) < 0) return;
@@ -92,13 +94,15 @@ static void start_entry(MultiwatchEntry *e, const char *cwd) {
     e->finished_at = 0;
 }
 
-void multiwatch_execute(char commands[MAX_MULTIWATCH_CMDS][512], int count, int out_fd, volatile int *cancel_flag, const char *cwd) {
+/* Run monitored commands in parallel, forward output, restart them, and honor cancellation. */
+void multiwatch_execute(char commands[MAX_MULTIWATCH_CMDS][512], int count, int out_fd, volatile sig_atomic_t *cancel_flag, const char *cwd) {
     if (count <= 0 || !cancel_flag) return;
 
     MultiwatchEntry entries[MAX_MULTIWATCH_CMDS];
     memset(entries, 0, sizeof(entries));
 
     for (int i = 0; i < count; i++) {
+        entries[i].pipe_fd = -1;
         strncpy(entries[i].cmd, commands[i], sizeof(entries[i].cmd) - 1);
         start_entry(&entries[i], cwd);
     }
@@ -180,11 +184,12 @@ void multiwatch_execute(char commands[MAX_MULTIWATCH_CMDS][512], int count, int 
         }
     }
 
-    /* Terminate all active processes upon cancel */
+    /* Stop each monitored process group and reap it before returning to the prompt. */
     for (int i = 0; i < count; i++) {
         if (entries[i].pid > 0) {
             kill(-entries[i].pid, SIGINT);
             kill(-entries[i].pid, SIGTERM);
+            while (waitpid(entries[i].pid, NULL, 0) < 0 && errno == EINTR) {}
             entries[i].pid = 0;
         }
         if (entries[i].pipe_fd >= 0) {

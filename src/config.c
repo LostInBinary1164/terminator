@@ -29,6 +29,7 @@ static const struct {
     { ACTION_PREV_TAB,      "PREV_TAB",       "Ctrl+Shift+Tab",   XK_ISO_Left_Tab, ControlMask | ShiftMask }
 };
 
+/* Convert a string such as Ctrl+Shift+C into an X11 key and modifier mask. */
 static bool parse_key_combo(const char *combo, KeySym *out_sym, unsigned int *out_mod) {
     if (!combo || !out_sym || !out_mod) return false;
     *out_sym = NoSymbol;
@@ -95,6 +96,7 @@ static bool parse_key_combo(const char *combo, KeySym *out_sym, unsigned int *ou
     return (*out_sym != NoSymbol);
 }
 
+/* Load default bindings, choose the config path, then apply saved overrides. */
 void config_init(const char *custom_path) {
     memset(&g_config, 0, sizeof(g_config));
 
@@ -123,6 +125,7 @@ void config_init(const char *custom_path) {
     config_load();
 }
 
+/* Check whether another action already owns this key combination. */
 static bool check_conflict(KeyAction target_action, KeySym sym, unsigned int mod) {
     for (int i = 1; i < (int)ACTION_COUNT; i++) {
         if ((KeyAction)i == target_action) continue;
@@ -133,6 +136,7 @@ static bool check_conflict(KeyAction target_action, KeySym sym, unsigned int mod
     return false;
 }
 
+/* Validate and apply a new key binding without allowing conflicts. */
 bool config_set_binding(const char *action_name, const char *combo_str, char *err_msg, size_t err_len) {
     KeyAction target = ACTION_NONE;
     for (int i = 1; i < (int)ACTION_COUNT; i++) {
@@ -165,6 +169,7 @@ bool config_set_binding(const char *action_name, const char *combo_str, char *er
     return true;
 }
 
+/* Read ACTION=COMBO entries from the config file and apply valid bindings. */
 void config_load(void) {
     FILE *fp = fopen(g_config.config_path, "r");
     if (!fp) {
@@ -195,6 +200,7 @@ void config_load(void) {
     fclose(fp);
 }
 
+/* Write the current key bindings to the user's config file. */
 bool config_save(void) {
     FILE *fp = fopen(g_config.config_path, "w");
     if (!fp) return false;
@@ -210,6 +216,7 @@ bool config_save(void) {
     return true;
 }
 
+/* Map an X11 key event to its configured action. */
 KeyAction config_lookup(KeySym keysym, unsigned int state) {
     unsigned int clean_state = state & (ControlMask | ShiftMask | Mod1Mask);
 
@@ -231,6 +238,7 @@ KeyAction config_lookup(KeySym keysym, unsigned int state) {
     return ACTION_NONE;
 }
 
+/* Return the printable name for a key action. */
 const char *config_get_action_name(KeyAction action) {
     if (action >= 1 && action < ACTION_COUNT) {
         return g_config.bindings[action].name;

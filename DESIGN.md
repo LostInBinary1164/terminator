@@ -88,7 +88,7 @@ A common design pitfall in multi-threaded shells is that `chdir()` modifies the 
 - This guarantees 100% directory isolation between tabs in both Thread Mode and Process Mode.
 
 ### 2.3 Shared State Synchronization
-The command history (up to 10,000 commands) is shared across all tabs and persisted to `~/.terminator_history`.
+The command history (up to 10,000 commands) is shared across all tabs and persisted to `~/.bash_history`.
 
 1. **Shared Memory (`mmap`)**:
    In Process Mode, memory is allocated prior to forking any tabs using:
@@ -102,11 +102,11 @@ The command history (up to 10,000 commands) is shared across all tabs and persis
    ```c
    sem_t *sem = sem_open(sem_name, O_CREAT | O_EXCL, 0600, 1);
    ```
-   Every mutation of history performs:
+   History reads and mutations take the same lock. Readers copy an entry into caller-owned memory before releasing it, so a concurrent full-history shift cannot invalidate a returned pointer. Updates perform:
    ```c
    sem_wait(sem);
    /* Update in-memory history table */
-   /* Append entry to ~/.terminator_history */
+   /* Append entry to ~/.bash_history */
    sem_post(sem);
    ```
    This guarantees atomicity across both processes and threads on Linux and macOS.
@@ -120,7 +120,7 @@ Command execution always takes place in child processes created via `fork()`:
 
 - **Foreground Commands**:
   1. The child process creates a new process group via `setpgid(0, 0)`.
-  2. The parent shell sets `tab->fg_pid = pgid`.
+  2. The parent shell sets the foreground process group in the tab's shared control block (`tab->control->fg_pid`).
   3. The shell blocks using `waitpid(pgid, &status, WUNTRACED)`.
   4. If interrupted by `Ctrl+C` or `Ctrl+Z`, signals are routed to this process group.
 
@@ -150,7 +150,7 @@ typedef struct Job {
 
 ### 3.3 Built-ins: `jobs`, `fg`, and `bg`
 - **`jobs`**: Iterates through the list of jobs, calling `waitpid(-job->pgid, &status, WNOHANG | WUNTRACED | WCONTINUED)` to harvest state transitions, and prints status formatted as `[1]+ Stopped sleep 100`.
-- **`fg [%id]`**: Retrieves the specified job (or current `+` job), sends `kill(-job->pgid, SIGCONT)`, assigns `tab->fg_pid = job->pgid`, and waits for it via `waitpid()`.
+- **`fg [%id]`**: Retrieves the specified job (or current `+` job), sends `kill(-job->pgid, SIGCONT)`, stores the process group in `tab->control->fg_pid`, and waits for it via `waitpid()`.
 - **`bg [%id]`**: Retrieves the stopped job, sends `kill(-job->pgid, SIGCONT)`, updates state to `JOB_RUNNING`, and prints `[<id>]+ <cmd> &`.
 
 ---
@@ -166,7 +166,7 @@ When a command finishes executing, the tab writes a 1-byte sentinel marker (`0x1
 
 ### 4.2 Pipeline Implementation (`cmd1 | cmd2 | ... | cmdN`)
 For a pipeline with $N$ commands:
-1. $N - 1$ pipes are allocated: `int pipes[N - 1][2]`.
+1. A command line is split into $N$ stages, then heap storage is allocated for $N - 1$ pipes and $N$ child process IDs. There is no fixed pipeline-stage array limit; actual limits are the command buffer, available memory, and operating-system resources.
 2. $N$ child processes are forked.
 3. For child $i \in [0, N-1]$:
    - If $i > 0$: `dup2(pipes[i - 1][0], STDIN_FILENO)` (connects input from previous pipe).
@@ -239,9 +239,9 @@ Terminator implements explicit signal delivery via X11 event translation:
 - **Routing Signals from X11 Events**:
   Because all user keystrokes arrive through Xlib `KeyPress` events rather than standard terminal line disciplines:
   - **`Ctrl+C` Event**:
-    If a foreground process group is registered (`tab->fg_pid > 0`), the shell delivers `kill(-tab->fg_pid, SIGINT)`. If `multiWatch` is running, its cancellation flag is set. If the user is typing a command, the line is cleared and `^C` is appended to the buffer.
+    If a foreground process group is registered (`tab->control->fg_pid > 0`), the shell delivers `kill(-tab->control->fg_pid, SIGINT)`. If `multiWatch` is running, its cancellation flag in the same shared control block is set. If the user is typing a command, the line is cleared and `^C` is appended to the buffer.
   - **`Ctrl+Z` Event**:
-    If a foreground process group is running, the shell delivers `kill(-tab->fg_pid, SIGTSTP)`. The shell's `waitpid(..., WUNTRACED)` receives `WIFSTOPPED`, moves the process to `tab->jobs` with status `JOB_STOPPED`, prints `[<id>]+ Stopped <cmd>`, and returns the prompt.
+    If a foreground process group is running, the shell delivers `kill(-tab->control->fg_pid, SIGTSTP)`. The shell's `waitpid(..., WUNTRACED)` receives `WIFSTOPPED`, moves the process to `tab->jobs` with status `JOB_STOPPED`, prints `[<id>]+ Stopped <cmd>`, and returns the prompt.
 
 ---
 

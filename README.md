@@ -1,8 +1,8 @@
 # Terminator — Multi-Tab X11 Terminal Emulator & Shell in C
 
-Terminator is a Linux terminal emulator and shell written in C using **Xlib (X11)**. It provides a tabbed terminal interface and a built-in shell that supports command execution, pipelines of arbitrary length, I/O redirection, background job control, searchable history (exact match and Longest Common Substring), filename autocompletion, parallel command monitoring (`multiWatch`), and an internal interpreter for Bash scripts with nested `if/elif/else/fi` conditional logic.
+Terminator is an X11 terminal emulator and shell written in C using **Xlib**. It provides a tabbed interface and a built-in shell with external command execution, dynamically sized pipelines, I/O redirection, job control, searchable history, filename autocompletion, parallel command monitoring (`multiWatch`), and an interpreter for the Bash script subset described below. Linux is the primary target; macOS builds use XQuartz.
 
-Terminator operates in two execution modes: **Thread Mode** (default) and **Process Mode** (`useProcess=True`), maintaining strict working directory and job isolation between tabs while synchronizing a persistent, shared 10,000-command history using shared memory and POSIX semaphores.
+Terminator operates in two execution modes: **Thread Mode** (default) and **Process Mode** (`useProcess=True`), maintaining per-tab working directories and job lists while sharing a locked history of up to 10,000 commands in `~/.bash_history`.
 
 ---
 
@@ -23,10 +23,9 @@ Terminator operates in two execution modes: **Thread Mode** (default) and **Proc
    - [Filename Autocompletion (`Tab`)](#filename-autocompletion-tab)
    - [Signal Handling & Job Control](#signal-handling--job-control)
    - [Customizable Hotkeys (`~/.terminatorrc`)](#customizable-hotkeys-terminatorrc)
-   - [Internal Bash Script Interpreter](#internal-bash-script-interpreter)
-6. [Testing](#testing)
-7. [Architecture Overview](#architecture-overview)
-8. [Known Limitations](#known-limitations)
+   - [Script Execution](#script-execution)
+6. [Architecture Overview](#architecture-overview)
+7. [Known Limitations](#known-limitations)
 
 ---
 
@@ -36,16 +35,17 @@ Terminator operates in two execution modes: **Thread Mode** (default) and **Proc
 - **Double-Buffered Rendering**: Smooth rendering using an off-screen `Pixmap` backbuffer to prevent screen flickering.
 - **Dual Execution Modes**:
   - **Thread Mode**: One process where each tab runs in its own POSIX thread (`pthread`), communicating with the GUI through pipes.
-  - **Process Mode**: GUI runs in the parent process; each tab `fork()`s an isolated process. Shared memory (`mmap`) and POSIX semaphores synchronize the history across tabs.
+  - **Process Mode**: GUI runs in the parent process; each tab `fork()`s an isolated process. Shared memory (`mmap`) carries job-control signals and multiWatch cancellation, while shared history uses POSIX semaphores.
 - **Per-Tab Directory Isolation**: Changing directories (`cd`) in one tab never impacts other tabs in either mode.
-- **Pipelines & Redirection**: Arbitrary-length pipelines (`cmd1 | cmd2 | ... | cmdN`) combined with input `<` and output `>`, `>>` redirection.
+- **Pipelines & Redirection**: Dynamically sized pipelines (`cmd1 | cmd2 | ... | cmdN`) combined with input `<` and output `>`, `>>` redirection.
 - **Multiline & Quoting Rules**: Automatic line continuation (`>`) on unclosed quotes (`'`, `"`), unbalanced substitutions (`$(...)`, `` `...` ``), or trailing `\`. Nested command substitutions are evaluated innermost-first.
 - **Job Control**: Background jobs (`&`), process group isolation (`setpgid`), and management commands (`jobs`, `fg`, `bg`).
 - **Signal Handling**: Forwarding `SIGINT` (Ctrl+C) and `SIGTSTP` (Ctrl+Z) to foreground processes via `kill()` while keeping Terminator alive.
 - **`multiWatch` Command**: Parallel process execution with `poll`/`select`, 2-second reload timer, formatted timestamps with 52-hyphen separators, and Ctrl+C cancellation.
-- **Searchable History**: Up to 10,000 commands saved to `~/.terminator_history`. `Ctrl+R` performs exact matching and Longest Common Substring (LCS > 2) matching.
+- **Searchable History**: Up to 10,000 commands saved to `~/.bash_history` and shared across tabs. `Ctrl+R` performs exact matching and Longest Common Substring (LCS > 2) matching.
 - **Filename Autocompletion**: `Tab` triggers prefix completion. Single matches complete immediately; multiple matches expand to the Longest Common Prefix (LCP) and display a numbered list for numeric selection.
-- **Internal Bash Script Interpreter**: Runs `./script.sh`, `bash script.sh`, and `source script.sh` directly with support for variables, `$#`, `$?`, `$1..$9`, and nested `if/elif/else/fi` with bracket tests (`[ ... ]`).
+- **X11 Clipboard**: Copy and paste through X11 selections, including UTF-8 text owned by other applications.
+- **Internal Script Interpreter**: Runs `./script.sh`, `. script.sh`, `source script.sh`, and `bash script.sh` internally with support for variables, `$#`, `$?`, `$1..$9`, and nested `if/elif/else/fi` with bracket tests (`[ ... ]`).
 
 ---
 
@@ -110,7 +110,7 @@ In process mode, the parent process runs the GUI and each tab is an isolated chi
 In both modes:
 - External commands run in child processes (`fork() + execvp()`).
 - History remains fully shared and synchronized across tabs.
-- Crashing or exiting one tab does not affect other tabs or the GUI.
+- Closing a tab leaves other tabs and the GUI running.
 
 ---
 
@@ -157,6 +157,7 @@ If Enter is pressed while a command is incomplete, Terminator displays the conti
 - **Trailing Backslash**: Lines ending with `\` continue on the next line.
 - **Unclosed Quotes**: Single `'` and double `"` quotes span across lines.
 - **Command Substitution**: `$(...)` and backticks ``` `...` ``` can span lines and nest arbitrarily.
+- **Bash Code Blocks**: `if` blocks, loops, `case` blocks, and function bodies continue until complete, then run together through Bash.
 
 **Quoting Semantics**:
 - Single quotes (`'...'`): Fully literal; `$VAR` and substitutions are never expanded.
@@ -168,6 +169,11 @@ user@terminator> echo "Files in $(basename $(pwd)): $(ls | \
 Files in Terminator: 12
 user@terminator> echo 'literal: $HOME' "expanded: $HOME"
 literal: $HOME expanded: /home/user
+user@terminator> for name in Ada Linus; do
+>   echo "Hello, $name"
+> done
+Hello, Ada
+Hello, Linus
 ```
 
 ### Parallel Command Monitoring (`multiWatch`)
@@ -189,7 +195,7 @@ user@terminator>
 - Pressing `Ctrl+C` terminates all child processes and returns to the shell prompt.
 
 ### Searchable History (`Ctrl+R` & `history`)
-- The history file (`~/.terminator_history`) holds the last 10,000 commands.
+- The history file (`~/.bash_history`) holds the last 10,000 commands.
 - `history` displays the 1,000 most recent commands.
 - Pressing `Ctrl+R` triggers search mode:
   ```text
@@ -250,14 +256,14 @@ Default keybindings are fully configurable without recompilation via `~/.termina
 
 Conflicts and invalid bindings are reported at startup and fall back to defaults.
 
-### Internal Bash Script Interpreter
-Terminator executes scripts directly without delegating to `/bin/bash`:
+### Script Execution
+These invocation forms use Terminator's built-in interpreter, including `bash script.sh`:
 ```bash
 ./script.sh arg1
 bash script.sh arg1
 source script.sh arg1
 ```
-Supported script features:
+The built-in interpreter supports:
 - Variable assignments (`VAR=value`) and expansions (`$VAR`, `${VAR}`).
 - Special variables: `$1` through `$9`, `$#` (argument count), `$?` (exit status), `$0` (script path).
 - Nested conditional blocks: `if ... then ... elif ... then ... else ... fi`.
@@ -267,23 +273,6 @@ Supported script features:
   - File tests: `-f` (regular file), `-d` (directory), `-e` (exists), `-s` (non-empty).
 - Explicit exits: `exit [n]`.
 - Syntax validation: Reports syntax errors (e.g., missing `fi`, unclosed brackets) before execution.
-
----
-
-## Testing
-
-Terminator comes with a test harness covering internal algorithms, pipeline execution, quoting, and script evaluation:
-
-```bash
-make test
-```
-
-This runs:
-1. `tests/unit_tests`: 28 unit tests validating LCS history search, autocompletion, script evaluation, and quoting.
-2. `tests/test_pipes.sh`: Verifies `<`, `>`, `>>`, and multi-stage pipelines.
-3. `tests/test_quotes.sh`: Tests literal single quotes, double quote variable expansions, and command substitutions.
-4. `tests/test_script.sh`: Validates nested script conditionals, argument handling, and variable assignment.
-5. `tests/check.sh`: Runs the script validation test from the course specification.
 
 ---
 
@@ -314,7 +303,7 @@ This runs:
                       +-----------------------------+
                       |   Shared History (mmap)     |
                       |  - POSIX Named Semaphore    |
-                      |  - ~/.terminator_history    |
+                      |  - ~/.bash_history         |
                       +-----------------------------+
 ```
 

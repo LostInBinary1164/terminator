@@ -46,6 +46,8 @@ typedef struct {
     Atom atom_clipboard;
     Atom atom_targets;
     Atom atom_utf8_string;
+    Atom atom_paste_property;
+    bool clipboard_string_fallback;
 
     bool running;
 } Gui;

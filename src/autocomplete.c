@@ -1,19 +1,23 @@
 #include "autocomplete.h"
 
+/* Clear autocomplete state for a newly created tab. */
 void autocomplete_init(AutocompleteState *ac) {
     if (!ac) return;
     memset(ac, 0, sizeof(AutocompleteState));
 }
 
+/* Forget the previous matches and selection. */
 void autocomplete_reset(AutocompleteState *ac) {
     if (!ac) return;
     memset(ac, 0, sizeof(AutocompleteState));
 }
 
+/* Sort directory matches alphabetically. */
 static int compare_strings(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
 }
 
+/* Find the shared starting characters across all matches. */
 static void compute_lcp(char matches[][256], int count, char *lcp_out, size_t max_len) {
     if (count <= 0 || !lcp_out || max_len == 0) return;
     strncpy(lcp_out, matches[0], max_len - 1);
@@ -28,6 +32,7 @@ static void compute_lcp(char matches[][256], int count, char *lcp_out, size_t ma
     }
 }
 
+/* Return whether a completed path refers to a directory. */
 static bool is_directory(const char *path) {
     struct stat st;
     if (stat(path, &st) == 0) {
@@ -36,10 +41,12 @@ static bool is_directory(const char *path) {
     return false;
 }
 
+/* Complete the word before the cursor or prepare numbered choices for matches. */
 bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, int *cursor, char *hint_out, size_t hint_len) {
     if (!ac || !line || !cursor || *cursor < 0) return false;
     autocomplete_reset(ac);
     if (hint_out) hint_out[0] = '\0';
+    if (cwd) strncpy(ac->cwd, cwd, sizeof(ac->cwd) - 1);
 
     int cur = *cursor;
     int start = cur;
@@ -165,6 +172,7 @@ bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, in
     return true;
 }
 
+/* Replace the pending word when the user chooses one of the numbered matches. */
 bool autocomplete_handle_key(AutocompleteState *ac, char c, char *line, int *cursor) {
     if (!ac || !ac->is_selecting || !line || !cursor) return false;
 
@@ -172,10 +180,12 @@ bool autocomplete_handle_key(AutocompleteState *ac, char c, char *line, int *cur
         int idx = c - '1';
         if (idx < ac->match_count) {
             char search_dir[PATH_MAX];
+            /* Resolve relative choices against the tab directory used for matching. */
             if (ac->dir_part[0] == '/') {
-                strncpy(search_dir, ac->dir_part, sizeof(search_dir) - 1);
+                snprintf(search_dir, sizeof(search_dir), "%s", ac->dir_part);
             } else {
-                snprintf(search_dir, sizeof(search_dir), "%s", ac->dir_part[0] ? ac->dir_part : ".");
+                snprintf(search_dir, sizeof(search_dir), "%s/%s", ac->cwd[0] ? ac->cwd : ".",
+                         ac->dir_part[0] ? ac->dir_part : "");
             }
             char full_entry[PATH_MAX];
             snprintf(full_entry, sizeof(full_entry), "%s/%s", search_dir, ac->matches[idx]);

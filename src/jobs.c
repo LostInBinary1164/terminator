@@ -1,5 +1,6 @@
 #include "jobs.h"
 
+/* Set up an empty per-tab job list and its job-number counters. */
 void job_list_init(JobList *jl) {
     if (!jl) return;
     jl->head = NULL;
@@ -8,6 +9,7 @@ void job_list_init(JobList *jl) {
     jl->previous_id = -1;
 }
 
+/* Add a process group to the job list and mark it current. */
 Job *job_add(JobList *jl, pid_t pgid, const char *cmd, JobState state) {
     if (!jl) return NULL;
     Job *job = (Job *)malloc(sizeof(Job));
@@ -26,6 +28,7 @@ Job *job_add(JobList *jl, pid_t pgid, const char *cmd, JobState state) {
     return job;
 }
 
+/* Find a job by its shell-visible job number. */
 Job *job_find(JobList *jl, int id) {
     if (!jl) return NULL;
     Job *curr = jl->head;
@@ -36,6 +39,7 @@ Job *job_find(JobList *jl, int id) {
     return NULL;
 }
 
+/* Find a job by the process-group ID used for signals and waits. */
 Job *job_find_by_pgid(JobList *jl, pid_t pgid) {
     if (!jl) return NULL;
     Job *curr = jl->head;
@@ -46,6 +50,7 @@ Job *job_find_by_pgid(JobList *jl, pid_t pgid) {
     return NULL;
 }
 
+/* Return the current job, falling back to the list head if needed. */
 Job *job_get_current(JobList *jl) {
     if (!jl) return NULL;
     if (jl->current_id > 0) {
@@ -55,6 +60,7 @@ Job *job_get_current(JobList *jl) {
     return jl->head;
 }
 
+/* Remove one job and update the current/previous job references. */
 void job_remove(JobList *jl, int id) {
     if (!jl) return;
     Job **curr = &jl->head;
@@ -75,6 +81,7 @@ void job_remove(JobList *jl, int id) {
     }
 }
 
+/* Poll child groups, update job states, collect notifications, and remove finished jobs. */
 void job_check_status(JobList *jl, char *notify_buf, size_t max_len) {
     if (!jl) return;
     if (notify_buf) notify_buf[0] = '\0';
@@ -125,6 +132,7 @@ void job_check_status(JobList *jl, char *notify_buf, size_t max_len) {
     }
 }
 
+/* Format the job list for display by the `jobs` built-in. */
 void job_format_list(JobList *jl, char *output, size_t max_len) {
     if (!jl || !output || max_len == 0) return;
     output[0] = '\0';
@@ -150,6 +158,7 @@ void job_format_list(JobList *jl, char *output, size_t max_len) {
     }
 }
 
+/* Free every job record when a tab is destroyed. */
 void job_free_all(JobList *jl) {
     if (!jl) return;
     Job *curr = jl->head;

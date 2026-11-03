@@ -5,6 +5,7 @@
 
 Gui g_gui;
 
+/* Convert a hex color string to an allocated X11 pixel value. */
 static unsigned long parse_color(Display *dpy, int screen, const char *hex) {
     XColor col;
     Colormap cm = DefaultColormap(dpy, screen);
@@ -14,6 +15,7 @@ static unsigned long parse_color(Display *dpy, int screen, const char *hex) {
     return (hex[1] == '0' || hex[1] == '1') ? BlackPixel(dpy, screen) : WhitePixel(dpy, screen);
 }
 
+/* Recreate the off-screen drawing surface after a size change. */
 static void update_backbuffer(void) {
     if (g_gui.backbuffer) {
         XFreePixmap(g_gui.dpy, g_gui.backbuffer);
@@ -22,6 +24,7 @@ static void update_backbuffer(void) {
                                      DefaultDepth(g_gui.dpy, g_gui.screen));
 }
 
+/* Open the X display, create the window, load drawing resources, and start tab 1. */
 bool gui_init(ExecMode mode) {
     memset(&g_gui, 0, sizeof(Gui));
     g_gui.exec_mode = mode;
@@ -102,6 +105,7 @@ bool gui_init(ExecMode mode) {
     g_gui.atom_clipboard = XInternAtom(g_gui.dpy, "CLIPBOARD", False);
     g_gui.atom_targets = XInternAtom(g_gui.dpy, "TARGETS", False);
     g_gui.atom_utf8_string = XInternAtom(g_gui.dpy, "UTF8_STRING", False);
+    g_gui.atom_paste_property = XInternAtom(g_gui.dpy, "TERMINATOR_PASTE", False);
 
     /* Map window and create off-screen pixmap */
     XMapWindow(g_gui.dpy, g_gui.win);
@@ -113,6 +117,7 @@ bool gui_init(ExecMode mode) {
     return true;
 }
 
+/* Create a tab with a unique ID and select it. */
 void gui_new_tab(void) {
     if (g_gui.tab_count >= MAX_TABS) return;
 
@@ -131,9 +136,11 @@ void gui_new_tab(void) {
     gui_redraw();
 }
 
+/* Stop and remove a tab, then select a remaining tab or end the app. */
 void gui_close_tab(int idx) {
     if (idx < 0 || idx >= g_gui.tab_count) return;
 
+    int previous_active_idx = g_gui.active_tab_idx;
     tab_destroy(g_gui.tabs[idx], g_gui.exec_mode);
 
     for (int i = idx; i < g_gui.tab_count - 1; i++) {
@@ -146,6 +153,17 @@ void gui_close_tab(int idx) {
         return;
     }
 
+    if (previous_active_idx > idx) {
+        g_gui.active_tab_idx = previous_active_idx - 1;
+    } else if (previous_active_idx == idx) {
+        g_gui.active_tab_idx = (idx < g_gui.tab_count) ? idx : g_gui.tab_count - 1;
+    } else {
+        g_gui.active_tab_idx = previous_active_idx;
+    }
+
+    /* Tab IDs are stable: keep the remaining tabs' numbers and let the next
+     * click on [+] use the next unused ID from gui_new_tab().
+     */
     if (g_gui.active_tab_idx >= g_gui.tab_count) {
         g_gui.active_tab_idx = g_gui.tab_count - 1;
     }
@@ -153,6 +171,7 @@ void gui_close_tab(int idx) {
     gui_redraw();
 }
 
+/* Select an existing tab by its position in the tab array. */
 void gui_switch_tab(int idx) {
     if (idx >= 0 && idx < g_gui.tab_count) {
         g_gui.active_tab_idx = idx;
@@ -160,6 +179,7 @@ void gui_switch_tab(int idx) {
     }
 }
 
+/* Store text and claim X11's primary and clipboard selections. */
 void gui_copy_selection(const char *text) {
     if (!text) return;
     strncpy(g_gui.clipboard_buffer, text, sizeof(g_gui.clipboard_buffer) - 1);
@@ -169,12 +189,12 @@ void gui_copy_selection(const char *text) {
     XSetSelectionOwner(g_gui.dpy, g_gui.atom_clipboard, g_gui.win, CurrentTime);
 }
 
-void gui_paste_clipboard(void) {
+/* Insert received clipboard bytes at the active tab's input cursor. */
+static void insert_paste_text(const char *text) {
     if (g_gui.active_tab_idx < 0 || g_gui.active_tab_idx >= g_gui.tab_count) return;
     Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
     if (!tab) return;
 
-    const char *text = g_gui.clipboard_buffer;
     if (!text || text[0] == '\0') return;
 
     size_t plen = strlen(text);
@@ -190,6 +210,19 @@ void gui_paste_clipboard(void) {
     }
 }
 
+/* Use our saved selection directly or ask the current X11 clipboard owner for UTF-8. */
+void gui_paste_clipboard(void) {
+    if (g_gui.active_tab_idx < 0 || g_gui.active_tab_idx >= g_gui.tab_count) return;
+    if (XGetSelectionOwner(g_gui.dpy, g_gui.atom_clipboard) == g_gui.win) {
+        insert_paste_text(g_gui.clipboard_buffer);
+        return;
+    }
+    g_gui.clipboard_string_fallback = true;
+    XConvertSelection(g_gui.dpy, g_gui.atom_clipboard, g_gui.atom_utf8_string,
+                      g_gui.atom_paste_property, g_gui.win, CurrentTime);
+}
+
+/* Draw tab labels, close targets, and the [+] control. */
 static void draw_tab_bar(void) {
     /* Fill tab bar background */
     XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_tab_bg);
@@ -246,6 +279,7 @@ static void draw_tab_bar(void) {
     XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, cur_x + 10, tab_y + g_gui.font_ascent + 2, "+", 1);
 }
 
+/* Paint the tab bar, terminal output, prompt, and input buffer. */
 void gui_redraw(void) {
     if (!g_gui.backbuffer) return;
 
@@ -346,6 +380,7 @@ void gui_redraw(void) {
     XFlush(g_gui.dpy);
 }
 
+/* Route mouse clicks to tab selection, close/new controls, or scrolling. */
 static void handle_click(int x, int y, int button) {
     if (y < g_gui.tab_bar_height) {
         int cur_x = 8;
@@ -400,6 +435,7 @@ static void handle_click(int x, int y, int button) {
     }
 }
 
+/* Finish history search, collect multiline input, or submit a command. */
 static void handle_enter_key(Tab *tab) {
     if (tab->in_hist_search) {
         char search_results[10][HIST_MAX_CMD_LEN];
@@ -473,6 +509,7 @@ static void handle_enter_key(Tab *tab) {
     gui_redraw();
 }
 
+/* Apply key bindings and edit the active tab's input line. */
 static void handle_keypress(XKeyEvent *ev) {
     if (g_gui.active_tab_idx < 0 || g_gui.active_tab_idx >= g_gui.tab_count) return;
     Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
@@ -484,10 +521,10 @@ static void handle_keypress(XKeyEvent *ev) {
 
     /* 1. Signals: Ctrl+C and Ctrl+Z */
     if ((ev->state & ControlMask) && (keysym == XK_c || keysym == XK_C)) {
-        if (tab->fg_pid > 0) {
-            kill(-tab->fg_pid, SIGINT);
-        } else if (tab->multiwatch_cancel == 0) {
-            tab->multiwatch_cancel = 1;
+        if (tab->control && tab->control->fg_pid > 0) {
+            kill(-(pid_t)tab->control->fg_pid, SIGINT);
+        } else if (tab->control && tab->control->multiwatch_cancel == 0) {
+            tab->control->multiwatch_cancel = 1;
         }
         tab->in_hist_search = false;
         tab->in_multiline = false;
@@ -501,8 +538,8 @@ static void handle_keypress(XKeyEvent *ev) {
     }
 
     if ((ev->state & ControlMask) && (keysym == XK_z || keysym == XK_Z)) {
-        if (tab->fg_pid > 0) {
-            kill(-tab->fg_pid, SIGTSTP);
+        if (tab->control && tab->control->fg_pid > 0) {
+            kill(-(pid_t)tab->control->fg_pid, SIGTSTP);
         }
         gui_redraw();
         return;
@@ -625,9 +662,7 @@ static void handle_keypress(XKeyEvent *ev) {
             } else if (tab->hist_browse_idx > 0) {
                 tab->hist_browse_idx--;
             }
-            const char *h = history_get(tab->hist_browse_idx);
-            if (h) {
-                strncpy(tab->input_line, h, sizeof(tab->input_line) - 1);
+            if (history_get(tab->hist_browse_idx, tab->input_line, sizeof(tab->input_line))) {
                 tab->cursor_pos = strlen(tab->input_line);
                 gui_redraw();
             }
@@ -641,10 +676,7 @@ static void handle_keypress(XKeyEvent *ev) {
                 tab->hist_browse_idx = -1;
                 strncpy(tab->input_line, tab->saved_input, sizeof(tab->input_line) - 1);
             } else {
-                const char *h = history_get(tab->hist_browse_idx);
-                if (h) {
-                    strncpy(tab->input_line, h, sizeof(tab->input_line) - 1);
-                }
+                history_get(tab->hist_browse_idx, tab->input_line, sizeof(tab->input_line));
             }
             tab->cursor_pos = strlen(tab->input_line);
             gui_redraw();
@@ -719,6 +751,7 @@ static void handle_keypress(XKeyEvent *ev) {
     }
 }
 
+/* Process X11 events and tab output until the window is closed. */
 void gui_run(void) {
     int x11_fd = ConnectionNumber(g_gui.dpy);
 
@@ -771,6 +804,34 @@ void gui_run(void) {
                         reply.property = None;
                     }
                     XSendEvent(g_gui.dpy, req->requestor, False, 0, (XEvent *)&reply);
+                    break;
+                }
+                case SelectionNotify: {
+                    if (ev.xselection.property == None) {
+                        /* Some older clipboard owners expose only the legacy STRING target. */
+                        if (g_gui.clipboard_string_fallback) {
+                            g_gui.clipboard_string_fallback = false;
+                            XConvertSelection(g_gui.dpy, g_gui.atom_clipboard, XA_STRING,
+                                              g_gui.atom_paste_property, g_gui.win, CurrentTime);
+                        }
+                        break;
+                    }
+                    Atom actual_type;
+                    int actual_format;
+                    unsigned long nitems, bytes_after;
+                    unsigned char *data = NULL;
+                    if (XGetWindowProperty(g_gui.dpy, g_gui.win, g_gui.atom_paste_property,
+                                           0, MAX_CMD_LEN / 4, True, AnyPropertyType,
+                                           &actual_type, &actual_format, &nitems, &bytes_after,
+                                           &data) == Success && data && actual_format == 8) {
+                        size_t text_len = nitems < MAX_CMD_LEN - 1 ? nitems : MAX_CMD_LEN - 1;
+                        char text[MAX_CMD_LEN];
+                        memcpy(text, data, text_len);
+                        text[text_len] = '\0';
+                        insert_paste_text(text);
+                    }
+                    g_gui.clipboard_string_fallback = false;
+                    if (data) XFree(data);
                     break;
                 }
                 case DestroyNotify:
@@ -843,6 +904,7 @@ void gui_run(void) {
     }
 }
 
+/* Destroy tabs and release X11 fonts, graphics, windows, and display resources. */
 void gui_cleanup(void) {
     for (int i = 0; i < g_gui.tab_count; i++) {
         tab_destroy(g_gui.tabs[i], g_gui.exec_mode);

@@ -6,6 +6,98 @@
 #include "jobs.h"
 #include "config.h"
 
+/* Ask Bash's syntax checker whether an unfinished command needs more input. */
+static bool bash_parser_needs_more_input(const char *line) {
+    int error_pipe[2];
+    if (pipe(error_pipe) < 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        close(error_pipe[0]);
+        dup2(error_pipe[1], STDERR_FILENO);
+        close(error_pipe[1]);
+        execl("/bin/bash", "bash", "-n", "-c", line, (char *)NULL);
+        _exit(127);
+    }
+
+    close(error_pipe[1]);
+    char diagnostics[1024] = {0};
+    size_t used = 0;
+    while (used < sizeof(diagnostics) - 1) {
+        ssize_t n = read(error_pipe[0], diagnostics + used, sizeof(diagnostics) - used - 1);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        used += (size_t)n;
+    }
+    close(error_pipe[0]);
+    waitpid(pid, NULL, 0);
+
+    return strstr(diagnostics, "unexpected end of file") != NULL ||
+           strstr(diagnostics, "delimited by end-of-file") != NULL;
+}
+
+/* Tell apart newlines inside quoted arguments from multiline Bash code blocks. */
+static bool has_unquoted_newline(const char *line) {
+    bool in_single = false, in_double = false, in_backtick = false;
+    for (size_t i = 0; line && line[i]; i++) {
+        char c = line[i];
+        if (c == '\\' && !in_single && line[i + 1]) {
+            i++;
+            continue;
+        }
+        if (c == '\'' && !in_double && !in_backtick) in_single = !in_single;
+        else if (c == '"' && !in_single && !in_backtick) in_double = !in_double;
+        else if (c == '`' && !in_single) in_backtick = !in_backtick;
+        else if (c == '\n' && !in_single && !in_double && !in_backtick) return true;
+    }
+    return false;
+}
+
+/* Run a complete multiline program in Bash and connect its output to the tab. */
+static int shell_execute_bash_block(const char *line, int out_fd, struct Tab *tab) {
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (tab && tab->cwd[0]) chdir(tab->cwd);
+        dup2(out_fd, STDOUT_FILENO);
+        dup2(out_fd, STDERR_FILENO);
+        execl("/bin/bash", "bash", "-c", line, (char *)NULL);
+        dprintf(STDERR_FILENO, "terminator: cannot start bash\n");
+        _exit(127);
+    }
+
+    setpgid(pid, pid);
+    if (tab && tab->control) tab->control->fg_pid = (sig_atomic_t)pid;
+
+    int status = 0;
+    while (waitpid(pid, &status, WUNTRACED) < 0) {
+        if (errno != EINTR) {
+            status = 1 << 8;
+            break;
+        }
+    }
+
+    int exit_status = WIFEXITED(status) ? WEXITSTATUS(status) :
+                      WIFSIGNALED(status) ? 128 + WTERMSIG(status) :
+                      WIFSTOPPED(status) ? 128 + WSTOPSIG(status) : 1;
+    if (tab) {
+        if (tab->control) tab->control->fg_pid = 0;
+        tab->last_exit_status = exit_status;
+    }
+    return exit_status;
+}
+
+/* Detect open quotes, substitutions, continuations, or unfinished Bash blocks. */
 bool shell_is_line_incomplete(const char *line) {
     if (!line) return false;
     size_t len = strlen(line);
@@ -58,10 +150,18 @@ bool shell_is_line_incomplete(const char *line) {
         return true;
     }
 
+    /* Bash reports an unexpected EOF for unfinished compound commands such
+     * as if/fi, for/do/done, case/esac, and function bodies.
+     */
+    if (bash_parser_needs_more_input(line)) {
+        return true;
+    }
+
     return false;
 }
 
 /* Run a command string and capture its stdout output */
+/* Run a command in a child shell and capture its standard output. */
 static void run_subshell_capture(const char *cmd, const char *cwd, char *out_buf, size_t max_out) {
     if (!cmd || !out_buf || max_out == 0) return;
     out_buf[0] = '\0';
@@ -111,6 +211,7 @@ static void run_subshell_capture(const char *cmd, const char *cwd, char *out_buf
 }
 
 /* Expand innermost command substitution $(...) or `...` */
+/* Replace one innermost $(...) or backtick substitution in place. */
 static bool expand_single_substitution(char *str, size_t max_len, const char *cwd) {
     int len = strlen(str);
 
@@ -180,6 +281,7 @@ static bool expand_single_substitution(char *str, size_t max_len, const char *cw
     return false;
 }
 
+/* Expand command substitutions and environment/status variables in a command. */
 void shell_expand_substitutions_and_vars(const char *input, char *output, size_t max_len, const char *cwd, int last_status) {
     if (!input || !output || max_len == 0) return;
 
@@ -265,6 +367,7 @@ typedef struct {
     bool append_output;
 } Command;
 
+/* Split one pipeline segment into arguments, redirections, and glob matches. */
 static void parse_single_command(char *cmd_str, Command *cmd, const char *cwd) {
     cmd->argc = 0;
     cmd->input_file = NULL;
@@ -363,6 +466,7 @@ static void parse_single_command(char *cmd_str, Command *cmd, const char *cwd) {
     cmd->argv[cmd->argc] = NULL;
 }
 
+/* Free the strings allocated while parsing a command. */
 static void free_command(Command *cmd) {
     for (int i = 0; i < cmd->argc; i++) {
         if (cmd->argv[i]) free(cmd->argv[i]);
@@ -371,6 +475,7 @@ static void free_command(Command *cmd) {
     if (cmd->output_file) free(cmd->output_file);
 }
 
+/* Return whether a command name is handled inside Terminator. */
 bool shell_is_builtin(const char *cmd) {
     if (!cmd) return false;
     return (strcmp(cmd, "cd") == 0 ||
@@ -381,9 +486,11 @@ bool shell_is_builtin(const char *cmd) {
             strcmp(cmd, "fg") == 0 ||
             strcmp(cmd, "bg") == 0 ||
             strcmp(cmd, "source") == 0 ||
+            strcmp(cmd, ".") == 0 ||
             strcmp(cmd, "bindkey") == 0);
 }
 
+/* Run a built-in such as cd, history, source, or job control in the current tab. */
 int shell_execute_builtin(int argc, char **argv, int out_fd, struct Tab *tab) {
     if (argc == 0 || !argv || !argv[0]) return 0;
     const char *cmd = argv[0];
@@ -467,7 +574,7 @@ int shell_execute_builtin(int argc, char **argv, int out_fd, struct Tab *tab) {
         snprintf(msg, sizeof(msg), "%s\n", j->command);
         write(out_fd, msg, strlen(msg));
 
-        tab->fg_pid = j->pgid;
+        if (tab->control) tab->control->fg_pid = (sig_atomic_t)j->pgid;
         kill(-j->pgid, SIGCONT);
 
         int status;
@@ -479,7 +586,7 @@ int shell_execute_builtin(int argc, char **argv, int out_fd, struct Tab *tab) {
         } else {
             job_remove(&tab->jobs, j->id);
         }
-        tab->fg_pid = 0;
+        if (tab->control) tab->control->fg_pid = 0;
         return 0;
     }
 
@@ -509,7 +616,7 @@ int shell_execute_builtin(int argc, char **argv, int out_fd, struct Tab *tab) {
         return 0;
     }
 
-    if (strcmp(cmd, "source") == 0) {
+    if (strcmp(cmd, "source") == 0 || strcmp(cmd, ".") == 0) {
         if (argc < 2) {
             write(out_fd, "terminator: source: filename argument required\n", 47);
             return 1;
@@ -521,7 +628,8 @@ int shell_execute_builtin(int argc, char **argv, int out_fd, struct Tab *tab) {
         } else {
             snprintf(fullpath, sizeof(fullpath), "%s/%s", tab->cwd, filepath);
         }
-        return script_execute_file(fullpath, argc - 1, argv + 1, out_fd, tab ? tab->cwd : ".", tab ? &tab->script_ctx : NULL);
+        return script_execute_file(fullpath, argc - 2, argv + 2, out_fd,
+                                   tab ? tab->cwd : ".", tab ? &tab->script_ctx : NULL);
     }
 
     if (strcmp(cmd, "bindkey") == 0) {
@@ -547,8 +655,17 @@ int shell_execute_builtin(int argc, char **argv, int out_fd, struct Tab *tab) {
     return 0;
 }
 
+/* Expand and dispatch one command, including built-ins, pipelines, and redirections. */
 int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab) {
     if (!line) return 0;
+
+    /* Multiline input is a Bash program (quoted strings, compound commands,
+     * loops, functions, and other Bash syntax), so let Bash parse and run it.
+     */
+    if (has_unquoted_newline(line)) {
+        return shell_execute_bash_block(line, out_fd, tab);
+    }
+
     char expanded[MAX_CMD_LEN];
     const char *cwd = tab ? tab->cwd : ".";
     int last_status = tab ? tab->last_exit_status : 0;
@@ -562,9 +679,10 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
         char cmds[MAX_MULTIWATCH_CMDS][512];
         int count = 0;
         if (multiwatch_parse_syntax(trimmed + 10, cmds, &count)) {
-            if (tab) tab->multiwatch_cancel = 0;
-            volatile int dummy_cancel = 0;
-            volatile int *p_cancel = tab ? &tab->multiwatch_cancel : &dummy_cancel;
+            if (tab && tab->control) tab->control->multiwatch_cancel = 0;
+            volatile sig_atomic_t dummy_cancel = 0;
+            volatile sig_atomic_t *p_cancel = tab && tab->control ?
+                &tab->control->multiwatch_cancel : &dummy_cancel;
             multiwatch_execute(cmds, count, out_fd, p_cancel, cwd);
             return 0;
         } else {
@@ -583,29 +701,59 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
     }
 
     /* Split pipeline: cmd1 | cmd2 | ... | cmdN */
-    char *pipe_parts[MAX_PIPES];
+    char *dup_line = strdup(trimmed);
+    if (!dup_line) return 1;
+    size_t part_capacity = strlen(dup_line) + 1;
+    char **pipe_parts = calloc(part_capacity, sizeof(*pipe_parts));
+    if (!pipe_parts) {
+        free(dup_line);
+        return 1;
+    }
     int num_cmds = 0;
 
-    char *dup_line = strdup(trimmed);
     char *curr_pos = dup_line;
     bool in_sq = false;
     bool in_dq = false;
+    bool in_bt = false;
+    int substitution_depth = 0;
     char *part_start = curr_pos;
 
-    while (*curr_pos && num_cmds < MAX_PIPES) {
+    while (*curr_pos && (size_t)num_cmds < part_capacity) {
+        if (*curr_pos == '\\' && !in_sq && curr_pos[1]) {
+            curr_pos += 2;
+            continue;
+        }
         if (*curr_pos == '\'' && !in_dq) {
             in_sq = !in_sq;
         } else if (*curr_pos == '"' && !in_sq) {
             in_dq = !in_dq;
-        } else if (*curr_pos == '|' && !in_sq && !in_dq) {
+        } else if (*curr_pos == '`' && !in_sq) {
+            in_bt = !in_bt;
+        } else if (!in_sq && !in_bt && *curr_pos == '$' && curr_pos[1] == '(') {
+            substitution_depth++;
+            curr_pos++;
+        } else if (!in_sq && !in_bt && substitution_depth > 0 && *curr_pos == '(') {
+            substitution_depth++;
+        } else if (!in_sq && !in_bt && substitution_depth > 0 && *curr_pos == ')') {
+            substitution_depth--;
+        } else if (*curr_pos == '|' && !in_sq && !in_dq && !in_bt && substitution_depth == 0) {
             *curr_pos = '\0';
             pipe_parts[num_cmds++] = trim_whitespace(part_start);
             part_start = curr_pos + 1;
         }
         curr_pos++;
     }
-    if (num_cmds < MAX_PIPES) {
+    if ((size_t)num_cmds < part_capacity) {
         pipe_parts[num_cmds++] = trim_whitespace(part_start);
+    }
+    for (int i = 0; i < num_cmds; i++) {
+        if (!pipe_parts[i][0]) {
+            const char *err = "terminator: empty command in pipeline\n";
+            write(out_fd, err, strlen(err));
+            free(pipe_parts);
+            free(dup_line);
+            return 2;
+        }
     }
 
     /* Single built-in check (without pipes) */
@@ -616,47 +764,47 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
         if (single_cmd.argc > 0 && shell_is_builtin(single_cmd.argv[0])) {
             int ret = shell_execute_builtin(single_cmd.argc, single_cmd.argv, out_fd, tab);
             free_command(&single_cmd);
+            free(pipe_parts);
             free(dup_line);
             if (tab) tab->last_exit_status = ret;
             return ret;
         }
 
-        /* Check for bash script invocation */
+        /* Run recognized script files with Terminator's interpreter, including `bash file`. */
         if (single_cmd.argc > 0) {
             const char *cmd0 = single_cmd.argv[0];
             bool is_script = false;
             char script_target[PATH_MAX];
+            int script_arg_start = 1;
+            bool explicit_bash = strcmp(cmd0, "bash") == 0 && single_cmd.argc >= 2;
+            const char *candidate = explicit_bash ? single_cmd.argv[1] : cmd0;
 
-            if (strcmp(cmd0, "bash") == 0 && single_cmd.argc > 1) {
-                is_script = true;
-                if (single_cmd.argv[1][0] == '/') {
-                    strncpy(script_target, single_cmd.argv[1], sizeof(script_target) - 1);
+            if (explicit_bash) script_arg_start = 2;
+            if (explicit_bash || candidate[0] == '.' || strchr(candidate, '/')) {
+                if (candidate[0] == '/') {
+                    strncpy(script_target, candidate, sizeof(script_target) - 1);
                 } else {
-                    snprintf(script_target, sizeof(script_target), "%s/%s", cwd, single_cmd.argv[1]);
+                    snprintf(script_target, sizeof(script_target), "%s/%s", cwd, candidate);
                 }
-            } else if (cmd0[0] == '.' || strchr(cmd0, '/')) {
-                if (cmd0[0] == '/') {
-                    strncpy(script_target, cmd0, sizeof(script_target) - 1);
-                } else {
-                    snprintf(script_target, sizeof(script_target), "%s/%s", cwd, cmd0);
-                }
+                script_target[sizeof(script_target) - 1] = '\0';
                 FILE *tf = fopen(script_target, "r");
                 if (tf) {
                     char header[64];
-                    if (fgets(header, sizeof(header), tf)) {
-                        if (strncmp(header, "#!", 2) == 0 || strstr(header, "sh")) {
-                            is_script = true;
-                        }
-                    }
+                    bool has_header = fgets(header, sizeof(header), tf) != NULL;
+                    size_t n = strlen(script_target);
+                    is_script = explicit_bash || (has_header &&
+                        (strncmp(header, "#!", 2) == 0 || strstr(header, "sh") != NULL)) ||
+                        (n >= 3 && strcmp(script_target + n - 3, ".sh") == 0);
                     fclose(tf);
                 }
             }
 
             if (is_script) {
-                int s_argc = (strcmp(cmd0, "bash") == 0) ? single_cmd.argc - 2 : single_cmd.argc - 1;
-                char **s_argv = (strcmp(cmd0, "bash") == 0) ? single_cmd.argv + 2 : single_cmd.argv + 1;
+                int s_argc = single_cmd.argc - script_arg_start;
+                char **s_argv = single_cmd.argv + script_arg_start;
                 int ret = script_execute_file(script_target, s_argc, s_argv, out_fd, cwd, tab ? &tab->script_ctx : NULL);
                 free_command(&single_cmd);
+                free(pipe_parts);
                 free(dup_line);
                 if (tab) tab->last_exit_status = ret;
                 return ret;
@@ -666,16 +814,31 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
     }
 
     /* Execute pipeline of external / mixed commands */
-    int pipes[MAX_PIPES - 1][2];
+    size_t pipe_count = (size_t)(num_cmds - 1);
+    int (*pipes)[2] = calloc(pipe_count ? pipe_count : 1, sizeof(*pipes));
+    pid_t *pids = calloc((size_t)num_cmds, sizeof(*pids));
+    if (!pipes || !pids) {
+        free(pipes);
+        free(pids);
+        free(pipe_parts);
+        free(dup_line);
+        return 1;
+    }
     for (int i = 0; i < num_cmds - 1; i++) {
         if (pipe(pipes[i]) < 0) {
             perror("pipe");
+            for (int j = 0; j < i; j++) {
+                close(pipes[j][0]);
+                close(pipes[j][1]);
+            }
+            free(pipes);
+            free(pids);
+            free(pipe_parts);
             free(dup_line);
             return 1;
         }
     }
 
-    pid_t pids[MAX_PIPES];
     pid_t pgid = 0;
 
     for (int i = 0; i < num_cmds; i++) {
@@ -687,6 +850,23 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
         }
 
         pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            free_command(&cmd);
+            for (int k = 0; k < num_cmds - 1; k++) {
+                close(pipes[k][0]);
+                close(pipes[k][1]);
+            }
+            if (pgid > 0) kill(-pgid, SIGTERM);
+            for (int k = 0; k < i; k++) {
+                if (pids[k] > 0) waitpid(pids[k], NULL, 0);
+            }
+            free(pipes);
+            free(pids);
+            free(pipe_parts);
+            free(dup_line);
+            return 1;
+        }
         if (pid == 0) {
             /* Child process */
             if (i == 0) {
@@ -788,6 +968,8 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
         close(pipes[k][1]);
     }
 
+    free(pipes);
+    free(pipe_parts);
     free(dup_line);
 
     int final_status = 0;
@@ -799,11 +981,12 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
             snprintf(bmsg, sizeof(bmsg), "[%d] %d\n", j ? j->id : 1, (int)pgid);
             write(out_fd, bmsg, strlen(bmsg));
         }
+        free(pids);
         return 0;
     }
 
     /* Foreground: wait for children */
-    if (tab) tab->fg_pid = pgid;
+    if (tab && tab->control) tab->control->fg_pid = (sig_atomic_t)pgid;
 
     for (int i = 0; i < num_cmds; i++) {
         int st = 0;
@@ -826,9 +1009,10 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
     }
 
     if (tab) {
-        tab->fg_pid = 0;
+        if (tab->control) tab->control->fg_pid = 0;
         tab->last_exit_status = final_status;
     }
 
+    free(pids);
     return final_status;
 }

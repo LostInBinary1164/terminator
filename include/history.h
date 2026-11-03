@@ -25,7 +25,7 @@ extern HistoryManager g_history;
 void history_init(ExecMode mode);
 void history_add(const char *cmd);
 int history_count(void);
-const char *history_get(int index);
+bool history_get(int index, char *output, size_t output_len);
 void history_get_display_list(char *output, size_t max_len, int limit);
 int history_search(const char *term, char results[][HIST_MAX_CMD_LEN], int max_results);
 void history_cleanup(void);

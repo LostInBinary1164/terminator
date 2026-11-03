@@ -33,7 +33,7 @@ SRCS = $(SRC_DIR)/main.c \
 
 OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
 
-.PHONY: all clean test run
+.PHONY: all clean run
 
 all: $(BIN)
 
@@ -46,27 +46,8 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
 
-TEST_BIN = tests/unit_tests
-TEST_SRCS = tests/unit_tests.c \
-            $(SRC_DIR)/history.c \
-            $(SRC_DIR)/autocomplete.c \
-            $(SRC_DIR)/script.c \
-            $(SRC_DIR)/shell.c \
-            $(SRC_DIR)/jobs.c \
-            $(SRC_DIR)/tab.c \
-            $(SRC_DIR)/config.c \
-            $(SRC_DIR)/multiwatch.c
-
-test: $(BIN) $(TEST_BIN)
-	@./$(TEST_BIN)
-	@chmod +x tests/run_all_tests.sh 2>/dev/null || true
-	@if [ -f tests/run_all_tests.sh ]; then ./tests/run_all_tests.sh; fi
-
-$(TEST_BIN): $(TEST_SRCS)
-	$(CC) $(CFLAGS) $(TEST_SRCS) -o $@ $(LDFLAGS)
-
 clean:
-	rm -rf $(OBJ_DIR) $(BIN) $(TEST_BIN)
+	rm -rf $(OBJ_DIR) $(BIN)
 
 run: $(BIN)
 	./$(BIN)

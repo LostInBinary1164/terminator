@@ -1,5 +1,6 @@
 #include "terminator.h"
 
+/* Print the supported command-line options. */
 static void print_usage(const char *prog) {
     printf("Terminator - Terminal Emulator & Shell in C (v%s)\n\n", TERMINATOR_VERSION);
     printf("Usage:\n");
@@ -10,9 +11,9 @@ static void print_usage(const char *prog) {
     printf("  --version, -v        Display version info\n");
 }
 
+/* Select the execution mode, initialize the app, then run and clean up the GUI. */
 int main(int argc, char **argv) {
     ExecMode mode = EXEC_MODE_THREAD;
-
     for (int i = 1; i < argc; i++) {
         if (strcasecmp(argv[i], "useProcess=True") == 0 ||
             strcasecmp(argv[i], "useProcess=1") == 0 ||

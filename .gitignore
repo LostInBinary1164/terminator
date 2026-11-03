@@ -1,5 +1,6 @@
 obj/
 terminator
+.cache/
 tests/unit_tests
 *.o
 .DS_Store

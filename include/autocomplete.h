@@ -10,6 +10,7 @@ typedef struct {
     int match_count;
     char prefix[256];
     char dir_part[PATH_MAX];
+    char cwd[PATH_MAX];
     int word_start;
     int word_end;
     bool is_selecting;

@@ -1,6 +1,7 @@
 #include "script.h"
 #include "shell.h"
 
+/* Initialize script variables, arguments, status, and script path. */
 void script_ctx_init(ScriptContext *ctx, const char *script_path, int argc, char **argv, int last_status) {
     if (!ctx) return;
     memset(ctx, 0, sizeof(ScriptContext));
@@ -18,6 +19,7 @@ void script_ctx_init(ScriptContext *ctx, const char *script_path, int argc, char
     }
 }
 
+/* Release copied script arguments and reset the argument count. */
 void script_ctx_free(ScriptContext *ctx) {
     if (!ctx) return;
     for (int i = 0; i < ctx->arg_count && i < 64; i++) {
@@ -29,6 +31,7 @@ void script_ctx_free(ScriptContext *ctx) {
     ctx->arg_count = 0;
 }
 
+/* Store a script variable, replacing its value if it already exists. */
 void script_set_var(ScriptContext *ctx, const char *name, const char *val) {
     if (!ctx || !name) return;
     for (int i = 0; i < ctx->var_count; i++) {
@@ -47,6 +50,7 @@ void script_set_var(ScriptContext *ctx, const char *name, const char *val) {
     }
 }
 
+/* Look up a script variable, falling back to the process environment. */
 const char *script_get_var(ScriptContext *ctx, const char *name) {
     if (!name) return NULL;
     if (ctx) {
@@ -59,6 +63,7 @@ const char *script_get_var(ScriptContext *ctx, const char *name) {
     return getenv(name);
 }
 
+/* Expand supported variables in one script line while respecting single quotes. */
 void script_expand_line(ScriptContext *ctx, const char *input, char *output, size_t max_len) {
     if (!input || !output || max_len == 0) return;
     output[0] = '\0';
@@ -155,6 +160,7 @@ void script_expand_line(ScriptContext *ctx, const char *input, char *output, siz
     output[out_idx] = '\0';
 }
 
+/* Remove one matching pair of outer quotes from a variable value. */
 static void unquote(char *str) {
     if (!str) return;
     int len = strlen(str);
@@ -164,6 +170,7 @@ static void unquote(char *str) {
     }
 }
 
+/* Evaluate a supported [ ... ] string, integer, or file test. */
 int script_evaluate_test(ScriptContext *ctx, const char *expr, const char *cwd) {
     if (!expr) return 1;
 
@@ -262,8 +269,44 @@ int script_evaluate_test(ScriptContext *ctx, const char *expr, const char *cwd) 
     return 1;
 }
 
+/* Detect lexical continuations without consuming separate if/then/fi script lines. */
+static bool script_needs_more_input(const char *line) {
+    bool single_quote = false, double_quote = false, backtick = false;
+    int substitution_depth = 0;
+    if (!line) return false;
+
+    for (size_t i = 0; line[i]; i++) {
+        char c = line[i];
+        if (c == '\\' && !single_quote && line[i + 1]) {
+            i++;
+            continue;
+        }
+        if (c == '\'' && !double_quote && !backtick) single_quote = !single_quote;
+        else if (c == '"' && !single_quote && !backtick) double_quote = !double_quote;
+        else if (c == '`' && !single_quote) backtick = !backtick;
+        else if (!single_quote && c == '$' && line[i + 1] == '(') {
+            substitution_depth++;
+            i++;
+        } else if (!single_quote && substitution_depth && c == '(') substitution_depth++;
+        else if (!single_quote && substitution_depth && c == ')') substitution_depth--;
+    }
+    size_t len = strlen(line);
+    size_t trailing_backslashes = 0;
+    while (len > 0 && line[len - 1] == '\\') {
+        trailing_backslashes++;
+        len--;
+    }
+    return single_quote || double_quote || backtick || substitution_depth > 0 ||
+           (trailing_backslashes % 2 != 0);
+}
+
+/* Check script conditional structure and bracket pairs before execution. */
 bool script_check_syntax(const char *content, char *err_buf, size_t err_len) {
     if (!content) return false;
+    if (script_needs_more_input(content)) {
+        if (err_buf) snprintf(err_buf, err_len, "unclosed quote or command substitution");
+        return false;
+    }
     int if_depth = 0;
 
     char *dup = strdup(content);
@@ -325,6 +368,7 @@ typedef struct {
     bool active;
 } IfBlockState;
 
+/* Validate a script, interpret supported statements, and send command output to out_fd. */
 int script_execute_file(const char *filepath, int argc, char **argv, int out_fd, const char *cwd, ScriptContext *opt_ctx) {
     if (!filepath) return 1;
 
@@ -358,11 +402,30 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
         return 2;
     }
 
-    ScriptContext local_ctx;
+    ScriptContext *local_ctx = NULL;
     ScriptContext *ctx = opt_ctx;
+    char *saved_args[64] = {0};
+    int saved_arg_count = 0;
+    char saved_script_path[PATH_MAX] = {0};
     if (!ctx) {
-        script_ctx_init(&local_ctx, filepath, argc, argv, 0);
-        ctx = &local_ctx;
+        local_ctx = (ScriptContext *)malloc(sizeof(*local_ctx));
+        if (!local_ctx) {
+            free(content);
+            return 1;
+        }
+        script_ctx_init(local_ctx, filepath, argc, argv, 0);
+        ctx = local_ctx;
+    } else {
+        /* Temporarily install this script's positional parameters, preserving sourced variables. */
+        saved_arg_count = ctx->arg_count;
+        if (saved_arg_count > 64) saved_arg_count = 64;
+        for (int i = 0; i < saved_arg_count; i++) saved_args[i] = ctx->args[i];
+        strncpy(saved_script_path, ctx->script_path, sizeof(saved_script_path) - 1);
+        for (int i = 0; i < ctx->arg_count && i < 64; i++) free(ctx->args[i]);
+        memset(ctx->args, 0, sizeof(ctx->args));
+        ctx->arg_count = argc < 64 ? argc : 64;
+        for (int i = 0; i < ctx->arg_count; i++) ctx->args[i] = argv && argv[i] ? strdup(argv[i]) : NULL;
+        strncpy(ctx->script_path, filepath, sizeof(ctx->script_path) - 1);
     }
 
     IfBlockState if_stack[32];
@@ -374,7 +437,23 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
     bool should_exit = false;
 
     while (line != NULL && !should_exit) {
-        char *trimmed = trim_whitespace(line);
+        char logical_line[MAX_CMD_LEN];
+        size_t logical_len = strlen(line);
+        if (logical_len >= sizeof(logical_line)) logical_len = sizeof(logical_line) - 1;
+        memcpy(logical_line, line, logical_len);
+        logical_line[logical_len] = '\0';
+
+        /* Keep quoted or substituted text together as one logical script command. */
+        while (script_needs_more_input(logical_line)) {
+            char *continuation = strtok_r(NULL, "\n", &saveptr);
+            if (!continuation) break;
+            size_t continuation_len = strlen(continuation);
+            if (logical_len + continuation_len + 2 >= sizeof(logical_line)) break;
+            logical_line[logical_len++] = '\n';
+            memcpy(logical_line + logical_len, continuation, continuation_len + 1);
+            logical_len += continuation_len;
+        }
+        char *trimmed = trim_whitespace(logical_line);
 
         /* Skip comments and empty lines */
         if (*trimmed == '#' || *trimmed == '\0') {
@@ -535,8 +614,17 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
     }
 
     free(content);
-    if (!opt_ctx) {
-        script_ctx_free(&local_ctx);
+    if (local_ctx) {
+        script_ctx_free(local_ctx);
+        free(local_ctx);
+    } else {
+        /* Restore the caller's positional parameters after `source` returns. */
+        for (int i = 0; i < ctx->arg_count && i < 64; i++) free(ctx->args[i]);
+        memset(ctx->args, 0, sizeof(ctx->args));
+        for (int i = 0; i < saved_arg_count; i++) ctx->args[i] = saved_args[i];
+        ctx->arg_count = saved_arg_count;
+        strncpy(ctx->script_path, saved_script_path, sizeof(ctx->script_path) - 1);
+        ctx->script_path[sizeof(ctx->script_path) - 1] = '\0';
     }
     return script_exit_code;
 }

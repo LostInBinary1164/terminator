@@ -52,7 +52,6 @@
 #define HISTORY_MAX_ENTRIES 10000
 #define HISTORY_DISPLAY_COUNT 1000
 #define MAX_ARGS 256
-#define MAX_PIPES 64
 #define MAX_JOBS 128
 #define MAX_VARS 512
 
@@ -61,7 +60,7 @@ typedef enum {
     EXEC_MODE_PROCESS = 1
 } ExecMode;
 
-/* Helper string trimming */
+/* Trim leading/trailing whitespace in place and return the first nonspace character. */
 static inline char *trim_whitespace(char *str) {
     if (!str) return NULL;
     while (isspace((unsigned char)*str)) str++;

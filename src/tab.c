@@ -4,6 +4,7 @@
 
 #define TAB_SENTINEL_READY "\x1E"
 
+/* Shorten paths under HOME for display in a tab title. */
 static void format_short_cwd(const char *cwd, char *out, size_t max_len) {
     if (!cwd || !out || max_len == 0) return;
     const char *home = getenv("HOME");
@@ -15,6 +16,7 @@ static void format_short_cwd(const char *cwd, char *out, size_t max_len) {
     }
 }
 
+/* Refresh a tab's label from its ID and current working directory. */
 void tab_update_title(Tab *tab) {
     if (!tab) return;
     char short_path[100];
@@ -22,6 +24,7 @@ void tab_update_title(Tab *tab) {
     snprintf(tab->title, sizeof(tab->title), "%d: %s", tab->id, short_path);
 }
 
+/* Add one complete line to the tab buffer, discarding the oldest at capacity. */
 void tab_append_line(Tab *tab, const char *line) {
     if (!tab || !line) return;
 
@@ -34,6 +37,7 @@ void tab_append_line(Tab *tab, const char *line) {
     }
 }
 
+/* Free all displayed lines and reset the tab's scroll position. */
 void tab_clear_screen(Tab *tab) {
     if (!tab) return;
     for (int i = 0; i < tab->line_count; i++) {
@@ -46,6 +50,7 @@ void tab_clear_screen(Tab *tab) {
     tab->scroll_offset = 0;
 }
 
+/* Convert command output into display lines while handling basic terminal controls. */
 void tab_append_output(Tab *tab, const char *text) {
     if (!tab || !text) return;
 
@@ -102,6 +107,7 @@ void tab_append_output(Tab *tab, const char *text) {
     }
 }
 
+/* Read complete commands from the GUI pipe, execute them, and signal completion. */
 static void tab_shell_loop(Tab *tab) {
     char cmd_buffer[MAX_CMD_LEN];
     int cmd_pos = 0;
@@ -120,11 +126,23 @@ static void tab_shell_loop(Tab *tab) {
 
         if (ch == '\n') {
             cmd_buffer[cmd_pos] = '\0';
-            cmd_pos = 0;
+
+            /* Keep reading when a command is continued across a quoted line,
+             * command substitution, or trailing backslash. The GUI sends the
+             * complete multiline command in one write, with embedded newlines.
+             */
+            if (shell_is_line_incomplete(cmd_buffer)) {
+                if (cmd_pos < (int)sizeof(cmd_buffer) - 1) {
+                    cmd_buffer[cmd_pos++] = '\n';
+                }
+                continue;
+            }
 
             if (strlen(cmd_buffer) > 0) {
                 shell_execute_line(cmd_buffer, tab->from_tab_pipe[1], -1, tab);
             }
+
+            cmd_pos = 0;
 
             /* Send sentinel that command execution finished */
             write(tab->from_tab_pipe[1], TAB_SENTINEL_READY, 1);
@@ -138,12 +156,14 @@ static void tab_shell_loop(Tab *tab) {
     tab->is_closed = true;
 }
 
+/* Thread-mode entry point for a tab's command-processing loop. */
 void *tab_thread_worker(void *arg) {
     Tab *tab = (Tab *)arg;
     tab_shell_loop(tab);
     return NULL;
 }
 
+/* Process-mode entry point; close unused pipe ends before serving the tab. */
 void tab_process_worker(Tab *tab) {
     /* Close unused ends in child */
     close(tab->to_tab_pipe[1]);
@@ -156,9 +176,19 @@ void tab_process_worker(Tab *tab) {
     _exit(0);
 }
 
+/* Allocate a tab, initialize its state and pipes, then start its worker. */
 Tab *tab_create(int id, ExecMode mode, const char *initial_cwd) {
     Tab *tab = (Tab *)calloc(1, sizeof(Tab));
     if (!tab) return NULL;
+
+    /* Keep only GUI-to-worker control values shared across forked tabs. */
+    tab->control = mmap(NULL, sizeof(*tab->control), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (tab->control == MAP_FAILED) {
+        free(tab);
+        return NULL;
+    }
+    memset(tab->control, 0, sizeof(*tab->control));
 
     tab->id = id;
     if (initial_cwd && initial_cwd[0]) {
@@ -184,6 +214,7 @@ Tab *tab_create(int id, ExecMode mode, const char *initial_cwd) {
 
     if (pipe(tab->to_tab_pipe) < 0 || pipe(tab->from_tab_pipe) < 0) {
         perror("terminator: pipe failed");
+        munmap(tab->control, sizeof(*tab->control));
         free(tab);
         return NULL;
     }
@@ -197,6 +228,7 @@ Tab *tab_create(int id, ExecMode mode, const char *initial_cwd) {
             perror("terminator: pthread_create failed");
             close(tab->to_tab_pipe[0]); close(tab->to_tab_pipe[1]);
             close(tab->from_tab_pipe[0]); close(tab->from_tab_pipe[1]);
+            munmap(tab->control, sizeof(*tab->control));
             free(tab);
             return NULL;
         }
@@ -206,6 +238,7 @@ Tab *tab_create(int id, ExecMode mode, const char *initial_cwd) {
             perror("terminator: fork failed for tab process");
             close(tab->to_tab_pipe[0]); close(tab->to_tab_pipe[1]);
             close(tab->from_tab_pipe[0]); close(tab->from_tab_pipe[1]);
+            munmap(tab->control, sizeof(*tab->control));
             free(tab);
             return NULL;
         } else if (pid == 0) {
@@ -222,6 +255,7 @@ Tab *tab_create(int id, ExecMode mode, const char *initial_cwd) {
     return tab;
 }
 
+/* Stop the worker, close pipes, and release the tab's buffers and state. */
 void tab_destroy(Tab *tab, ExecMode mode) {
     if (!tab) return;
 
@@ -243,10 +277,12 @@ void tab_destroy(Tab *tab, ExecMode mode) {
     tab_clear_screen(tab);
     job_free_all(&tab->jobs);
     script_ctx_free(&tab->script_ctx);
+    munmap(tab->control, sizeof(*tab->control));
 
     free(tab);
 }
 
+/* Send user-entered bytes from the GUI to the tab worker. */
 void tab_send_input(Tab *tab, const char *data, size_t len) {
     if (!tab || !data || len == 0 || tab->is_closed) return;
     write(tab->to_tab_pipe[1], data, len);

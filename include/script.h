@@ -3,6 +3,8 @@
 
 #include "common.h"
 
+struct Tab;
+
 typedef struct {
     char name[128];
     char value[1024];
@@ -24,6 +26,6 @@ const char *script_get_var(ScriptContext *ctx, const char *name);
 void script_expand_line(ScriptContext *ctx, const char *input, char *output, size_t max_len);
 int script_evaluate_test(ScriptContext *ctx, const char *expr, const char *cwd);
 bool script_check_syntax(const char *content, char *err_buf, size_t err_len);
-int script_execute_file(const char *filepath, int argc, char **argv, int out_fd, const char *cwd, ScriptContext *opt_ctx);
+int script_execute_file(const char *filepath, int argc, char **argv, int out_fd, const char *cwd, ScriptContext *opt_ctx, struct Tab *tab);
 
 #endif /* SCRIPT_H */

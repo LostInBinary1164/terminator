@@ -215,18 +215,42 @@ static void run_subshell_capture(const char *cmd, const char *cwd, char *out_buf
 static bool expand_single_substitution(char *str, size_t max_len, const char *cwd) {
     int len = strlen(str);
 
-    /* 1. Look for the innermost $(...) (i.e. the last '$(' in the string) */
+    /* Find the innermost command substitution, ignoring quoted/escaped text. */
     int best_open = -1;
+    bool in_single = false, in_double = false, in_backtick = false;
     for (int i = 0; i < len - 1; i++) {
-        if (str[i] == '$' && str[i + 1] == '(') {
+        char c = str[i];
+        if (c == '\\' && !in_single && i + 1 < len) {
+            i++;
+            continue;
+        }
+        if (c == '\'' && !in_double && !in_backtick) in_single = !in_single;
+        else if (c == '"' && !in_single && !in_backtick) in_double = !in_double;
+        else if (c == '`' && !in_single) in_backtick = !in_backtick;
+        else if (c == '$' && str[i + 1] == '(' && !in_single) {
             best_open = i;
+            i++;
         }
     }
 
     if (best_open != -1) {
         int best_close = -1;
+        int depth = 1;
+        bool sub_single = false, sub_double = false, sub_backtick = false;
         for (int j = best_open + 2; j < len; j++) {
-            if (str[j] == ')') {
+            char c = str[j];
+            if (c == '\\' && !sub_single && j + 1 < len) {
+                j++;
+                continue;
+            }
+            if (c == '\'' && !sub_double && !sub_backtick) sub_single = !sub_single;
+            else if (c == '"' && !sub_single && !sub_backtick) sub_double = !sub_double;
+            else if (c == '`' && !sub_single) sub_backtick = !sub_backtick;
+            else if (!sub_single && !sub_backtick && c == '$' && str[j + 1] == '(') {
+                depth++;
+                j++;
+            } else if (!sub_single && !sub_double && !sub_backtick && c == '(') depth++;
+            else if (!sub_single && !sub_double && !sub_backtick && c == ')' && --depth == 0) {
                 best_close = j;
                 break;
             }
@@ -253,29 +277,41 @@ static bool expand_single_substitution(char *str, size_t max_len, const char *cw
         }
     }
 
-    /* 2. Look for backticks `...` */
-    char *b1 = strchr(str, '`');
-    if (b1) {
-        char *b2 = strchr(b1 + 1, '`');
-        if (b2) {
-            char inner_cmd[MAX_CMD_LEN];
-            int cmd_len = b2 - (b1 + 1);
-            if (cmd_len >= (int)sizeof(inner_cmd)) cmd_len = sizeof(inner_cmd) - 1;
-            memcpy(inner_cmd, b1 + 1, cmd_len);
-            inner_cmd[cmd_len] = '\0';
-
-            char captured[MAX_CMD_LEN];
-            run_subshell_capture(inner_cmd, cwd, captured, sizeof(captured));
-
-            char rest[MAX_CMD_LEN];
-            strncpy(rest, b2 + 1, sizeof(rest) - 1);
-            rest[sizeof(rest) - 1] = '\0';
-
-            *b1 = '\0';
-            strncat(str, captured, max_len - strlen(str) - 1);
-            strncat(str, rest, max_len - strlen(str) - 1);
-            return true;
+    /* 2. Find an unescaped backtick pair outside single quotes. */
+    char *b1 = NULL, *b2 = NULL;
+    in_single = false;
+    in_double = false;
+    for (int i = 0; i < len; i++) {
+        char c = str[i];
+        if (c == '\\' && !in_single && i + 1 < len) {
+            i++;
+            continue;
         }
+        if (c == '\'' && !in_double) in_single = !in_single;
+        else if (c == '"' && !in_single) in_double = !in_double;
+        else if (c == '`' && !in_single) {
+            if (!b1) b1 = str + i;
+            else { b2 = str + i; break; }
+        }
+    }
+    if (b1 && b2) {
+        char inner_cmd[MAX_CMD_LEN];
+        int cmd_len = b2 - (b1 + 1);
+        if (cmd_len >= (int)sizeof(inner_cmd)) cmd_len = sizeof(inner_cmd) - 1;
+        memcpy(inner_cmd, b1 + 1, cmd_len);
+        inner_cmd[cmd_len] = '\0';
+
+        char captured[MAX_CMD_LEN];
+        run_subshell_capture(inner_cmd, cwd, captured, sizeof(captured));
+
+        char rest[MAX_CMD_LEN];
+        strncpy(rest, b2 + 1, sizeof(rest) - 1);
+        rest[sizeof(rest) - 1] = '\0';
+
+        *b1 = '\0';
+        strncat(str, captured, max_len - strlen(str) - 1);
+        strncat(str, rest, max_len - strlen(str) - 1);
+        return true;
     }
 
     return false;
@@ -450,11 +486,19 @@ static void parse_single_command(char *cmd_str, Command *cmd, const char *cwd) {
             } else {
                 snprintf(glob_pattern, sizeof(glob_pattern), "%s/%s", cwd, arg_buf);
             }
+            glob_pattern[sizeof(glob_pattern) - 1] = '\0';
 
             glob_t g;
-            if (glob(arg_buf, 0, NULL, &g) == 0) {
+            if (glob(glob_pattern, 0, NULL, &g) == 0) {
                 for (size_t gi = 0; gi < g.gl_pathc && cmd->argc < MAX_ARGS - 1; gi++) {
-                    cmd->argv[cmd->argc++] = strdup(g.gl_pathv[gi]);
+                    const char *match = g.gl_pathv[gi];
+                    if (arg_buf[0] != '/' && cwd && cwd[0]) {
+                        size_t cwd_len = strlen(cwd);
+                        if (strncmp(match, cwd, cwd_len) == 0 && match[cwd_len] == '/') {
+                            match += cwd_len + 1;
+                        }
+                    }
+                    cmd->argv[cmd->argc++] = strdup(match);
                 }
                 globfree(&g);
                 continue;
@@ -629,7 +673,7 @@ int shell_execute_builtin(int argc, char **argv, int out_fd, struct Tab *tab) {
             snprintf(fullpath, sizeof(fullpath), "%s/%s", tab->cwd, filepath);
         }
         return script_execute_file(fullpath, argc - 2, argv + 2, out_fd,
-                                   tab ? tab->cwd : ".", tab ? &tab->script_ctx : NULL);
+                                   tab ? tab->cwd : ".", tab ? &tab->script_ctx : NULL, tab);
     }
 
     if (strcmp(cmd, "bindkey") == 0) {
@@ -802,7 +846,8 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
             if (is_script) {
                 int s_argc = single_cmd.argc - script_arg_start;
                 char **s_argv = single_cmd.argv + script_arg_start;
-                int ret = script_execute_file(script_target, s_argc, s_argv, out_fd, cwd, tab ? &tab->script_ctx : NULL);
+                int ret = script_execute_file(script_target, s_argc, s_argv, out_fd, cwd,
+                                              tab ? &tab->script_ctx : NULL, tab);
                 free_command(&single_cmd);
                 free(pipe_parts);
                 free(dup_line);
@@ -892,8 +937,9 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
                 dup2(pipes[i][1], STDOUT_FILENO);
             } else {
                 dup2(out_fd, STDOUT_FILENO);
-                dup2(out_fd, STDERR_FILENO);
             }
+            /* Keep diagnostics from every pipeline stage visible in the GUI. */
+            dup2(out_fd, STDERR_FILENO);
 
             /* Close all pipeline file descriptors in child */
             for (int k = 0; k < num_cmds - 1; k++) {

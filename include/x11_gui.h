@@ -49,6 +49,15 @@ typedef struct {
     Atom atom_paste_property;
     bool clipboard_string_fallback;
 
+    /* Mouse text selection in the active tab's scrollback buffer. */
+    bool selecting_text;
+    bool has_selection;
+    int selection_tab_idx;
+    int selection_start_line;
+    int selection_start_col;
+    int selection_end_line;
+    int selection_end_col;
+
     bool running;
 } Gui;
 

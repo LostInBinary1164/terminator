@@ -71,6 +71,7 @@ bool gui_init(ExecMode mode) {
     /* Select input events */
     XSelectInput(g_gui.dpy, g_gui.win,
                  ExposureMask | KeyPressMask | ButtonPressMask |
+                 ButtonReleaseMask | PointerMotionMask |
                  StructureNotifyMask | FocusChangeMask);
 
     /* Load font */
@@ -139,6 +140,8 @@ void gui_new_tab(void) {
 /* Stop and remove a tab, then select a remaining tab or end the app. */
 void gui_close_tab(int idx) {
     if (idx < 0 || idx >= g_gui.tab_count) return;
+    g_gui.has_selection = false;
+    g_gui.selecting_text = false;
 
     int previous_active_idx = g_gui.active_tab_idx;
     tab_destroy(g_gui.tabs[idx], g_gui.exec_mode);
@@ -174,6 +177,10 @@ void gui_close_tab(int idx) {
 /* Select an existing tab by its position in the tab array. */
 void gui_switch_tab(int idx) {
     if (idx >= 0 && idx < g_gui.tab_count) {
+        if (idx != g_gui.active_tab_idx) {
+            g_gui.has_selection = false;
+            g_gui.selecting_text = false;
+        }
         g_gui.active_tab_idx = idx;
         gui_redraw();
     }
@@ -319,7 +326,40 @@ void gui_redraw(void) {
     XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_fg);
     for (int i = start_line; i < end_line; i++) {
         if (tab->lines[i]) {
-            XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y, tab->lines[i], strlen(tab->lines[i]));
+            const char *line = tab->lines[i];
+            int line_len = (int)strlen(line);
+            int sel_start = 0, sel_end = 0;
+            bool selected = g_gui.has_selection && g_gui.selection_tab_idx == g_gui.active_tab_idx;
+            int first_line = g_gui.selection_start_line;
+            int last_line = g_gui.selection_end_line;
+            int first_col = g_gui.selection_start_col;
+            int last_col = g_gui.selection_end_col;
+            if (first_line > last_line || (first_line == last_line && first_col > last_col)) {
+                int tmp = first_line; first_line = last_line; last_line = tmp;
+                tmp = first_col; first_col = last_col; last_col = tmp;
+            }
+            if (selected && i >= first_line && i <= last_line) {
+                sel_start = (i == first_line) ? first_col : 0;
+                sel_end = (i == last_line) ? last_col : line_len;
+                if (sel_start < 0) sel_start = 0;
+                if (sel_end > line_len) sel_end = line_len;
+            }
+            if (sel_end > sel_start) {
+                XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y, line, sel_start);
+                int selected_x = 10 + XTextWidth(g_gui.font, line, sel_start);
+                int selected_w = XTextWidth(g_gui.font, line + sel_start, sel_end - sel_start);
+                XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_highlight);
+                XFillRectangle(g_gui.dpy, g_gui.backbuffer, g_gui.gc, selected_x,
+                               draw_y - g_gui.font_ascent, selected_w, g_gui.char_height);
+                XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_bg);
+                XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, selected_x, draw_y,
+                            line + sel_start, sel_end - sel_start);
+                XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_fg);
+                XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc,
+                            selected_x + selected_w, draw_y, line + sel_end, line_len - sel_end);
+            } else {
+                XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y, line, line_len);
+            }
         }
         draw_y += g_gui.char_height;
     }
@@ -380,6 +420,70 @@ void gui_redraw(void) {
     XFlush(g_gui.dpy);
 }
 
+/* Convert a terminal-body mouse location to a visible scrollback line and column. */
+static bool selection_position(Tab *tab, int x, int y, int *line_out, int *col_out) {
+    if (!tab || !line_out || !col_out) return false;
+    int text_top = g_gui.tab_bar_height + 8;
+    int available_height = g_gui.win_height - text_top - 10;
+    int visible_rows = available_height / g_gui.char_height;
+    if (visible_rows < 2) visible_rows = 2;
+    int prompt_lines = 1 + (tab->autocomplete.is_selecting ? 1 : 0);
+    int history_rows = visible_rows - prompt_lines;
+    if (history_rows <= 0 || y < text_top || y >= text_top + history_rows * g_gui.char_height) return false;
+
+    int start_line = tab->line_count - history_rows - tab->scroll_offset;
+    if (start_line < 0) start_line = 0;
+    int line = start_line + (y - text_top) / g_gui.char_height;
+    if (line >= tab->line_count) return false;
+
+    const char *text = tab->lines[line] ? tab->lines[line] : "";
+    int len = (int)strlen(text);
+    int target_x = x - 10;
+    if (target_x < 0) target_x = 0;
+    int col = 0;
+    while (col < len && XTextWidth(g_gui.font, text, col + 1) <= target_x) col++;
+    if (col < len && XTextWidth(g_gui.font, text, col + 1) - target_x < g_gui.char_width / 2) col++;
+    *line_out = line;
+    *col_out = col;
+    return true;
+}
+
+/* Copy the selected scrollback range, preserving line breaks. */
+static bool copy_active_text_selection(void) {
+    if (!g_gui.has_selection || g_gui.selection_tab_idx < 0 || g_gui.selection_tab_idx >= g_gui.tab_count) return false;
+    Tab *tab = g_gui.tabs[g_gui.selection_tab_idx];
+    if (!tab || tab->line_count == 0) return false;
+
+    int first_line = g_gui.selection_start_line, last_line = g_gui.selection_end_line;
+    int first_col = g_gui.selection_start_col, last_col = g_gui.selection_end_col;
+    if (first_line > last_line || (first_line == last_line && first_col > last_col)) {
+        int tmp = first_line; first_line = last_line; last_line = tmp;
+        tmp = first_col; first_col = last_col; last_col = tmp;
+    }
+    if (first_line < 0 || last_line >= tab->line_count) return false;
+
+    size_t used = 0;
+    g_gui.clipboard_buffer[0] = '\0';
+    for (int i = first_line; i <= last_line; i++) {
+        const char *line = tab->lines[i] ? tab->lines[i] : "";
+        size_t len = strlen(line);
+        size_t begin = (i == first_line && first_col >= 0) ? (size_t)first_col : 0;
+        size_t end = (i == last_line && last_col >= 0) ? (size_t)last_col : len;
+        if (begin > len) begin = len;
+        if (end > len) end = len;
+        if (end < begin) end = begin;
+        size_t take = end - begin;
+        if (take > sizeof(g_gui.clipboard_buffer) - used - 1) take = sizeof(g_gui.clipboard_buffer) - used - 1;
+        memcpy(g_gui.clipboard_buffer + used, line + begin, take);
+        used += take;
+        if (i < last_line && used < sizeof(g_gui.clipboard_buffer) - 1) g_gui.clipboard_buffer[used++] = '\n';
+    }
+    g_gui.clipboard_buffer[used] = '\0';
+    XSetSelectionOwner(g_gui.dpy, XA_PRIMARY, g_gui.win, CurrentTime);
+    XSetSelectionOwner(g_gui.dpy, g_gui.atom_clipboard, g_gui.win, CurrentTime);
+    return true;
+}
+
 /* Route mouse clicks to tab selection, close/new controls, or scrolling. */
 static void handle_click(int x, int y, int button) {
     if (y < g_gui.tab_bar_height) {
@@ -418,7 +522,18 @@ static void handle_click(int x, int y, int button) {
         /* Terminal body click or scroll */
         if (g_gui.active_tab_idx >= 0 && g_gui.active_tab_idx < g_gui.tab_count) {
             Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
-            if (button == Button4) {
+            if (button == Button1) {
+                int line, col;
+                g_gui.has_selection = false;
+                if (selection_position(tab, x, y, &line, &col)) {
+                    g_gui.selecting_text = true;
+                    g_gui.selection_tab_idx = g_gui.active_tab_idx;
+                    g_gui.selection_start_line = g_gui.selection_end_line = line;
+                    g_gui.selection_start_col = g_gui.selection_end_col = col;
+                } else {
+                    g_gui.selecting_text = false;
+                }
+            } else if (button == Button4) {
                 /* Scroll up */
                 if (tab->scroll_offset + 3 < tab->line_count) {
                     tab->scroll_offset += 3;
@@ -572,7 +687,7 @@ static void handle_keypress(XKeyEvent *ev) {
         gui_switch_tab((g_gui.active_tab_idx - 1 + g_gui.tab_count) % g_gui.tab_count);
         return;
     } else if (action == ACTION_COPY) {
-        gui_copy_selection(tab->input_line);
+        if (!copy_active_text_selection()) gui_copy_selection(tab->input_line);
         return;
     } else if (action == ACTION_PASTE) {
         gui_paste_clipboard();
@@ -774,6 +889,26 @@ void gui_run(void) {
                     break;
                 case ButtonPress:
                     handle_click(ev.xbutton.x, ev.xbutton.y, ev.xbutton.button);
+                    break;
+                case MotionNotify:
+                    if (g_gui.selecting_text && (ev.xmotion.state & Button1Mask) &&
+                        g_gui.selection_tab_idx == g_gui.active_tab_idx) {
+                        Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
+                        int line, col;
+                        if (selection_position(tab, ev.xmotion.x, ev.xmotion.y, &line, &col)) {
+                            g_gui.selection_end_line = line;
+                            g_gui.selection_end_col = col;
+                            g_gui.has_selection = line != g_gui.selection_start_line ||
+                                                  col != g_gui.selection_start_col;
+                            gui_redraw();
+                        }
+                    }
+                    break;
+                case ButtonRelease:
+                    if (ev.xbutton.button == Button1 && g_gui.selecting_text) {
+                        g_gui.selecting_text = false;
+                        gui_redraw();
+                    }
                     break;
                 case KeyPress:
                     handle_keypress(&ev.xkey);

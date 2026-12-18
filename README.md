@@ -44,7 +44,7 @@ Terminator operates in two execution modes: **Thread Mode** (default) and **Proc
 - **`multiWatch` Command**: Parallel process execution with `poll`/`select`, 2-second reload timer, formatted timestamps with 52-hyphen separators, and Ctrl+C cancellation.
 - **Searchable History**: Up to 10,000 commands saved to `~/.bash_history` and shared across tabs. `Ctrl+R` performs exact matching and Longest Common Substring (LCS > 2) matching.
 - **Filename Autocompletion**: `Tab` triggers prefix completion. Single matches complete immediately; multiple matches expand to the Longest Common Prefix (LCP) and display a numbered list for numeric selection.
-- **X11 Clipboard**: Copy and paste through X11 selections, including UTF-8 text owned by other applications.
+- **X11 Clipboard**: Select scrollback text with the mouse and copy it with `Ctrl+Shift+C`; paste through X11 selections, including UTF-8 text owned by other applications. With no scrollback selection, `Ctrl+Shift+C` copies the current input line.
 - **Internal Script Interpreter**: Runs `./script.sh`, `. script.sh`, `source script.sh`, and `bash script.sh` internally with support for variables, `$#`, `$?`, `$1..$9`, and nested `if/elif/else/fi` with bracket tests (`[ ... ]`).
 
 ---
@@ -246,7 +246,7 @@ Default keybindings are fully configurable without recompilation via `~/.termina
 | `DEL_PREV_WORD` | `Ctrl+W` | Delete previous word |
 | `CLEAR_SCREEN` | `Ctrl+L` | Clear screen buffer |
 | `EOF_OR_EXIT` | `Ctrl+D` | Send EOF or close current tab |
-| `COPY` | `Ctrl+Shift+C` | Copy input line to X11 clipboard |
+| `COPY` | `Ctrl+Shift+C` | Copy selected scrollback text, or the input line if nothing is selected |
 | `PASTE` | `Ctrl+Shift+V` | Paste from X11 clipboard |
 | `HIST_SEARCH` | `Ctrl+R` | Open searchable history prompt |
 | `NEW_TAB` | `Ctrl+Shift+T` | Open a new tab |

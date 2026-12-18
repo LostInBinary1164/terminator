@@ -369,7 +369,7 @@ typedef struct {
 } IfBlockState;
 
 /* Validate a script, interpret supported statements, and send command output to out_fd. */
-int script_execute_file(const char *filepath, int argc, char **argv, int out_fd, const char *cwd, ScriptContext *opt_ctx) {
+int script_execute_file(const char *filepath, int argc, char **argv, int out_fd, const char *cwd, ScriptContext *opt_ctx, struct Tab *tab) {
     if (!filepath) return 1;
 
     FILE *fp = fopen(filepath, "r");
@@ -605,7 +605,7 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
             }
 
             /* Execute line via shell */
-            int res = shell_execute_line(clean_cmd, out_fd, -1, NULL);
+            int res = shell_execute_line(clean_cmd, out_fd, -1, tab);
             ctx->last_exit_status = res;
             script_exit_code = res;
         }

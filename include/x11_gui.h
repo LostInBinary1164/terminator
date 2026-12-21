@@ -44,6 +44,7 @@ typedef struct {
     /* Clipboard */
     char clipboard_buffer[MAX_CMD_LEN];
     Atom atom_clipboard;
+    Atom atom_wm_delete;
     Atom atom_targets;
     Atom atom_utf8_string;
     Atom atom_paste_property;

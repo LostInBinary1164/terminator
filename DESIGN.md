@@ -18,7 +18,7 @@ Core Xlib primitives used:
 - `XSetSelectionOwner()`, `XChangeProperty()`, `XSendEvent()`: Interacting with the X11 selection clipboard (`XA_PRIMARY`, `CLIPBOARD`).
 
 ### 1.2 Non-Blocking Event Loop
-To prevent busy-waiting, Terminator unifies event handling and IPC pipe reading into a single POSIX `select()` multiplexing loop:
+To prevent busy-waiting, Terminator unifies event handling and IPC pipe reading into a single POSIX `poll()` multiplexing loop:
 
 ```
                   +---------------------------+
@@ -28,7 +28,7 @@ To prevent busy-waiting, Terminator unifies event handling and IPC pipe reading 
                                 |
                                 v
               +------------------------------------+
-              |      POSIX select() Multiplexer     |
+              |      POSIX poll() Multiplexer     |
               | (Monitors X11 fd + Tab output fds) |
               +-----------------+------------------+
                                 |
@@ -38,7 +38,7 @@ To prevent busy-waiting, Terminator unifies event handling and IPC pipe reading 
             |                                       |
   XNextEvent() loop:                        Non-blocking read():
   - KeyPress                                - Append to scrollback
-  - ButtonPress (Tabs/Scroll)               - Check for ready sentinel
+  - ButtonPress (Tabs/Scroll)               - Refresh command completion
   - Expose / ConfigureNotify                - Flag need_redraw = 1
             |                                       |
             +-------------------+-------------------+
@@ -48,10 +48,10 @@ To prevent busy-waiting, Terminator unifies event handling and IPC pipe reading 
 ```
 
 1. **X11 Event Drain**: All queued X11 events are drained via `while (XPending(dpy)) { XNextEvent(dpy, &ev); }`.
-2. **File Descriptor Set Assembly**: The file descriptor set `rfds` is populated with:
+2. **File Descriptor Set Assembly**: The poll array contains:
    - `ConnectionNumber(dpy)` (the X11 socket).
    - Each active tab's output pipe read descriptor (`tab->from_tab_pipe[0]`).
-3. **Timed Blocking**: `select(max_fd + 1, &rfds, NULL, NULL, &tv)` sleeps until either:
+3. **Timed Blocking**: `poll()` sleeps until either:
    - An X11 user action occurs (keystroke, mouse click, window resize).
    - Command output arrives from any tab.
    - A short timeout expires (20 ms) to ensure UI responsiveness.
@@ -71,11 +71,11 @@ Terminator supports two distinct execution models selected via command-line argu
 | :--- | :--- | :--- |
 | **Tab Execution** | POSIX Thread (`pthread_create`) | Forked Child Process (`fork`) |
 | **Address Space** | Shared address space | Separate, isolated virtual memory |
-| **Directory State** | Per-tab `tab->cwd` buffer; child processes call `chdir(tab->cwd)` | Per-tab process `cwd` via `chdir()` |
+| **Directory State** | Per-tab `tab->cwd` buffer; child processes call `chdir(tab->cwd)` | Per-tab path buffer synchronized with the GUI after execution |
 | **Tab Crash Impact** | Protected by process boundaries during command execution | Fully isolated; process crash reaped via `waitpid` |
-| **GUI Communication** | POSIX unidirectional pipe pair | POSIX unidirectional pipe pair |
+| **GUI Communication** | Local socket and pipes | Local socket and pipes |
 | **History Storage** | In-process memory + file | Anonymous Shared Memory (`mmap`) + file |
-| **History Locking** | POSIX Named Semaphore (`sem_open`) / Mutex | POSIX Named Semaphore (`sem_open`) |
+| **History Locking** | POSIX Named Semaphore | POSIX Named Semaphore (`sem_open`) |
 
 ### 2.2 Working Directory Isolation
 A common design pitfall in multi-threaded shells is that `chdir()` modifies the current working directory for the entire process, which would cause `cd` in one tab to alter the working directory of all tabs.
@@ -88,7 +88,7 @@ A common design pitfall in multi-threaded shells is that `chdir()` modifies the 
 - This guarantees 100% directory isolation between tabs in both Thread Mode and Process Mode.
 
 ### 2.3 Shared State Synchronization
-The command history (up to 10,000 commands) is shared across all tabs and persisted to `~/.bash_history`.
+The command history (up to 10,000 commands) is shared across all tabs and persisted to `~/.terminator_history`.
 
 1. **Shared Memory (`mmap`)**:
    In Process Mode, memory is allocated prior to forking any tabs using:
@@ -106,7 +106,7 @@ The command history (up to 10,000 commands) is shared across all tabs and persis
    ```c
    sem_wait(sem);
    /* Update in-memory history table */
-   /* Append entry to ~/.bash_history */
+   /* Append entry to ~/.terminator_history */
    sem_post(sem);
    ```
    This guarantees atomicity across both processes and threads on Linux and macOS.
@@ -121,7 +121,7 @@ Command execution always takes place in child processes created via `fork()`:
 - **Foreground Commands**:
   1. The child process creates a new process group via `setpgid(0, 0)`.
   2. The parent shell sets the foreground process group in the tab's shared control block (`tab->control->fg_pid`).
-  3. The shell blocks using `waitpid(pgid, &status, WUNTRACED)`.
+  3. The shell blocks using `waitpid(-pgid, &status, WUNTRACED)`.
   4. If interrupted by `Ctrl+C` or `Ctrl+Z`, signals are routed to this process group.
 
 - **Background Commands (`cmd &`)**:
@@ -130,23 +130,7 @@ Command execution always takes place in child processes created via `fork()`:
   3. The shell prints `[<job_id>] <pid>` and immediately returns the prompt without waiting.
 
 ### 3.2 Job Control Data Structures
-Jobs are tracked per-tab via a linked list `JobList`:
-
-```c
-typedef enum {
-    JOB_RUNNING,
-    JOB_STOPPED,
-    JOB_DONE
-} JobState;
-
-typedef struct Job {
-    int id;              /* 1, 2, 3... */
-    pid_t pgid;          /* Process group ID */
-    char command[512];   /* Original command string */
-    JobState state;      /* Running, Stopped, Done */
-    struct Job *next;
-} Job;
-```
+Each tab keeps a linked list of jobs. A job tracks its process group ID, the PID and state of each pipeline stage, and the last stage’s exit status. The worker reaps background children while it waits for input. A pipeline finishes when every stage has exited and stops when its remaining stages have suspended.
 
 ### 3.3 Built-ins: `jobs`, `fg`, and `bg`
 - **`jobs`**: Iterates through the list of jobs, calling `waitpid(-job->pgid, &status, WNOHANG | WUNTRACED | WCONTINUED)` to harvest state transitions, and prints status formatted as `[1]+ Stopped sleep 100`.
@@ -158,11 +142,9 @@ typedef struct Job {
 ## 4. IPC (Pipes, `dup2`, Redirection & Substitutions)
 
 ### 4.1 GUI to Tab IPC
-Each tab communicates with the GUI through a dedicated pair of unidirectional UNIX pipes:
-1. `to_tab_pipe`: The GUI writes user commands to `to_tab_pipe[1]`; the tab shell reads from `to_tab_pipe[0]`.
-2. `from_tab_pipe`: The tab shell and its child processes write output to `from_tab_pipe[1]`; the GUI reads asynchronously from `from_tab_pipe[0]`.
+The GUI publishes a command in shared memory and sends a wake message over the tab’s Unix domain socket. The message carries a fresh standard input pipe descriptor via `SCM_RIGHTS`. The GUI closes its write end for Ctrl+D. The worker and its child processes send output via the tab’s separate output pipe.
 
-When a command finishes executing, the tab writes a 1-byte sentinel marker (`0x1E`, Record Separator) to `from_tab_pipe[1]`. The GUI recognizes this marker to transition from command-running state back to prompt-input state.
+After execution, the worker publishes its working directory and clears the atomic busy flag. The GUI observes that change before reading the directory snapshot. This lets output carry arbitrary text without reserving a completion marker.
 
 ### 4.2 Pipeline Implementation (`cmd1 | cmd2 | ... | cmdN`)
 For a pipeline with $N$ commands:
@@ -179,14 +161,12 @@ For a pipeline with $N$ commands:
 ### 4.3 I/O Redirection (`<`, `>`, `>>`)
 Redirection is performed inside each child process prior to `execvp()`:
 - `< infile`: `open(infile, O_RDONLY)` followed by `dup2(fd, STDIN_FILENO)`. If the file does not exist, an error is written to standard error and the child calls `_exit(1)` without running the binary.
-- `> outfile`: `open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644)` followed by `dup2(fd, STDOUT_FILENO)`.
-- `>> outfile`: `open(outfile, O_WRONLY | O_CREAT | O_APPEND, 0644)` followed by `dup2(fd, STDOUT_FILENO)`.
+- `> outfile`: `open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0666)` followed by `dup2(fd, STDOUT_FILENO)`.
+- `>> outfile`: `open(outfile, O_WRONLY | O_CREAT | O_APPEND, 0666)` followed by `dup2(fd, STDOUT_FILENO)`.
 - Independent offsets: Because every command opens files independently, concurrent background commands reading the same file maintain distinct kernel file table entries (`struct file`) and independent seek offsets.
 
 ### 4.4 Command Substitutions (`$(...)` and backticks)
-Command substitutions can be nested arbitrarily, e.g. `$(basename $(pwd))`.
-The parser identifies the **innermost** substitution by finding the **last** `$(` marker in the input string, which guarantees that no other `$(` precedes its matching closing `)`.
-The inner command is executed in a child subshell with stdout redirected to a pipe. The shell reads the output, strips trailing newlines, and splices the resulting string into the parent command string. This process repeats until no substitution markers remain.
+The shell scans for matching delimiters, tracking quotes and nested substitutions. It executes the substitution in a child shell, captures standard output through a pipe, and removes trailing newlines. Diagnostics go to the tab. The captured value is inserted as data while preserving the outer command’s quoting.
 
 ---
 

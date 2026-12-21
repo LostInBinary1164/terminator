@@ -16,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/types.h>

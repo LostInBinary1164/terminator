@@ -6,27 +6,65 @@ HistoryManager g_history;
 static void get_default_hist_file(char *dest, size_t max_len) {
     const char *home = getenv("HOME");
     if (home) {
-        snprintf(dest, max_len, "%s/.bash_history", home);
+        snprintf(dest, max_len, "%s/.terminator_history", home);
     } else {
-        snprintf(dest, max_len, ".bash_history");
+        snprintf(dest, max_len, ".terminator_history");
     }
 }
 
-/* Rewrite the history file from the bounded shared-memory list while its lock is held. */
-static void rewrite_history_file(void) {
-    if (!g_history.shm) return;
-    FILE *fp = fopen(g_history.hist_file, "w");
-    if (!fp) return;
-    for (int i = 0; i < g_history.shm->total_entries; i++) {
-        fprintf(fp, "%s\n", g_history.shm->entries[i]);
+static char *history_entry(int index) {
+    return g_history.shm->entries[(g_history.shm->first + index) % HISTORY_MAX_ENTRIES];
+}
+
+static void store_entry(const char *command) {
+    if (g_history.shm->total_entries == HISTORY_MAX_ENTRIES) {
+        g_history.shm->first = (g_history.shm->first + 1) % HISTORY_MAX_ENTRIES;
+        g_history.shm->total_entries--;
     }
-    fclose(fp);
+    snprintf(history_entry(g_history.shm->total_entries++), HIST_MAX_CMD_LEN, "%s", command);
+}
+
+/* Keep multiline commands as one record, while escaping literal backslashes. */
+static void write_entry(FILE *fp, const char *command) {
+    for (const char *p = command; *p; p++) {
+        if (*p == '\n') fputs("\\n", fp);
+        else if (*p == '\\') fputs("\\\\", fp);
+        else fputc(*p, fp);
+    }
+    fputc('\n', fp);
+}
+
+static void decode_entry(char *command) {
+    char *write_pos = command;
+    for (const char *p = command; *p && *p != '\n'; p++) {
+        if (*p == '\\' && (p[1] == 'n' || p[1] == '\\')) {
+            *write_pos++ = *++p == 'n' ? '\n' : '\\';
+        } else {
+            *write_pos++ = *p;
+        }
+    }
+    *write_pos = '\0';
+}
+
+static void rewrite_history_file(void) {
+    char temp[PATH_MAX];
+    if (snprintf(temp, sizeof(temp), "%s.XXXXXX", g_history.hist_file) >= (int)sizeof(temp)) return;
+    int fd = mkstemp(temp);
+    if (fd < 0) return;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) {
+        close(fd);
+        unlink(temp);
+        return;
+    }
+    for (int i = 0; i < g_history.shm->total_entries; i++) write_entry(fp, history_entry(i));
+    if (fclose(fp) < 0 || rename(temp, g_history.hist_file) < 0) unlink(temp);
 }
 
 /* Protect shared history with the process-shared semaphore or local mutex. */
 static void hist_lock(void) {
     if (g_history.sem && g_history.sem != SEM_FAILED) {
-        sem_wait(g_history.sem);
+        while (sem_wait(g_history.sem) < 0 && errno == EINTR) {}
     } else {
         pthread_mutex_lock(&g_history.local_mutex);
     }
@@ -42,7 +80,7 @@ static void hist_unlock(void) {
 }
 
 /* Allocate shared history, initialize synchronization, and load saved commands. */
-void history_init(ExecMode mode) {
+bool history_init(ExecMode mode) {
     memset(&g_history, 0, sizeof(g_history));
     g_history.mode = mode;
     g_history.is_shm_owner = true;
@@ -56,41 +94,39 @@ void history_init(ExecMode mode) {
     g_history.shm = (SharedHistory *)mmap(NULL, shm_size, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
     if (g_history.shm == MAP_FAILED) {
         perror("terminator: mmap failed for shared history");
-        g_history.shm = (SharedHistory *)calloc(1, shm_size);
-    } else {
-        memset(g_history.shm, 0, shm_size);
+        pthread_mutex_destroy(&g_history.local_mutex);
+        return false;
     }
 
-    /* Initialize POSIX named semaphore for process/thread sharing */
-    snprintf(g_history.sem_name, sizeof(g_history.sem_name), "/terminator_hist_%d_%ld", (int)getpid(), (long)time(NULL));
-    sem_unlink(g_history.sem_name);
-    g_history.sem = sem_open(g_history.sem_name, O_CREAT | O_EXCL, 0600, 1);
-    if (g_history.sem == SEM_FAILED) {
-        /* Fallback if named semaphore creation fails */
-        g_history.sem = NULL;
-    }
-
-    /* Load existing history from file */
-    FILE *fp = fopen(g_history.hist_file, "r");
-    bool history_file_truncated = false;
-    if (fp) {
-        char line[HIST_MAX_CMD_LEN];
-        while (fgets(line, sizeof(line), fp)) {
-            char *trimmed = trim_whitespace(line);
-            if (*trimmed == '\0') continue;
-            if (g_history.shm->total_entries < HISTORY_MAX_ENTRIES) {
-                strncpy(g_history.shm->entries[g_history.shm->total_entries], trimmed, HIST_MAX_CMD_LEN - 1);
-                g_history.shm->total_entries++;
-            } else {
-                /* Shift elements if max capacity reached */
-                memmove(&g_history.shm->entries[0], &g_history.shm->entries[1], sizeof(g_history.shm->entries[0]) * (HISTORY_MAX_ENTRIES - 1));
-                strncpy(g_history.shm->entries[HISTORY_MAX_ENTRIES - 1], trimmed, HIST_MAX_CMD_LEN - 1);
-                history_file_truncated = true;
-            }
+    {
+        snprintf(g_history.sem_name, sizeof(g_history.sem_name),
+                 "/term_hist_%d_%ld", (int)getpid(), (long)time(NULL));
+        g_history.sem = sem_open(g_history.sem_name, O_CREAT | O_EXCL, 0600, 1);
+        if (g_history.sem == SEM_FAILED) {
+            perror("terminator: sem_open");
+            history_cleanup();
+            return false;
         }
+        /* Tabs and forked pipeline built-ins share the open semaphore. */
+        sem_unlink(g_history.sem_name);
+    }
+
+    FILE *fp = fopen(g_history.hist_file, "r");
+    bool trimmed = false;
+    if (fp) {
+        char *line = NULL;
+        size_t capacity = 0;
+        while (getline(&line, &capacity, fp) >= 0) {
+            decode_entry(line);
+            if (!*line) continue;
+            trimmed |= g_history.shm->total_entries == HISTORY_MAX_ENTRIES;
+            store_entry(line);
+        }
+        free(line);
         fclose(fp);
     }
-    if (history_file_truncated) rewrite_history_file();
+    if (trimmed) rewrite_history_file();
+    return true;
 }
 
 /* Add a nonempty command to shared memory and append it to the history file. */
@@ -107,29 +143,26 @@ void history_add(const char *cmd) {
     /* Do not duplicate immediate previous command */
     if (g_history.shm->total_entries > 0) {
         int last_idx = g_history.shm->total_entries - 1;
-        if (strcmp(g_history.shm->entries[last_idx], clean) == 0) {
+        if (strcmp(history_entry(last_idx), clean) == 0) {
             hist_unlock();
             return;
         }
     }
 
     bool at_capacity = g_history.shm->total_entries >= HISTORY_MAX_ENTRIES;
-    if (!at_capacity) {
-        strncpy(g_history.shm->entries[g_history.shm->total_entries], clean, HIST_MAX_CMD_LEN - 1);
-        g_history.shm->total_entries++;
-    } else {
-        memmove(&g_history.shm->entries[0], &g_history.shm->entries[1], sizeof(g_history.shm->entries[0]) * (HISTORY_MAX_ENTRIES - 1));
-        strncpy(g_history.shm->entries[HISTORY_MAX_ENTRIES - 1], clean, HIST_MAX_CMD_LEN - 1);
-    }
-
+    store_entry(clean);
     if (at_capacity) {
         rewrite_history_file();
     } else {
-        /* Append until the in-memory history is full, then rewrite its retained window. */
-        FILE *fp = fopen(g_history.hist_file, "a");
-        if (fp) {
-            fprintf(fp, "%s\n", clean);
-            fclose(fp);
+        int fd = open(g_history.hist_file, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) {
+            FILE *fp = fdopen(fd, "a");
+            if (fp) {
+                write_entry(fp, clean);
+                fclose(fp);
+            } else {
+                close(fd);
+            }
         }
     }
 
@@ -152,7 +185,7 @@ bool history_get(int index, char *output, size_t output_len) {
     hist_lock();
     bool found = index >= 0 && index < g_history.shm->total_entries;
     if (found) {
-        strncpy(output, g_history.shm->entries[index], output_len - 1);
+        strncpy(output, history_entry(index), output_len - 1);
         output[output_len - 1] = '\0';
     }
     hist_unlock();
@@ -171,9 +204,9 @@ void history_get_display_list(char *output, size_t max_len, int limit) {
 
     for (int i = start; i < total; i++) {
         char buf[HIST_MAX_CMD_LEN + 32];
-        int len = snprintf(buf, sizeof(buf), " %5d  %s\n", i + 1, g_history.shm->entries[i]);
+        int len = snprintf(buf, sizeof(buf), " %5d  %s\n", i + 1, history_entry(i));
         if (written + len < max_len) {
-            strcat(output, buf);
+            memcpy(output + written, buf, (size_t)len + 1);
             written += len;
         } else {
             break;
@@ -189,7 +222,6 @@ static int longest_common_substring(const char *s1, const char *s2) {
     int len2 = strlen(s2);
     if (len1 == 0 || len2 == 0) return 0;
 
-    int max_lcs = 0;
     /* Since search terms and commands are typically short strings,
        sliding window check is very fast and uses minimal memory */
     for (int l = len1; l >= 1; l--) {
@@ -202,7 +234,7 @@ static int longest_common_substring(const char *s1, const char *s2) {
             }
         }
     }
-    return max_lcs;
+    return 0;
 }
 
 /* Search newest-first for an exact command, then for strongest substring matches. */
@@ -214,8 +246,8 @@ int history_search(const char *term, char results[][HIST_MAX_CMD_LEN], int max_r
 
     /* 1. Check for exact match (most recent first) */
     for (int i = total - 1; i >= 0; i--) {
-        if (strcmp(g_history.shm->entries[i], term) == 0) {
-            strncpy(results[0], g_history.shm->entries[i], HIST_MAX_CMD_LEN - 1);
+        if (strcmp(history_entry(i), term) == 0) {
+            strncpy(results[0], history_entry(i), HIST_MAX_CMD_LEN - 1);
             results[0][HIST_MAX_CMD_LEN - 1] = '\0';
             hist_unlock();
             return 1;
@@ -225,7 +257,7 @@ int history_search(const char *term, char results[][HIST_MAX_CMD_LEN], int max_r
     /* 2. Find maximum LCS length across all commands */
     int max_lcs = 0;
     for (int i = total - 1; i >= 0; i--) {
-        int lcs = longest_common_substring(term, g_history.shm->entries[i]);
+        int lcs = longest_common_substring(term, history_entry(i));
         if (lcs > max_lcs) {
             max_lcs = lcs;
         }
@@ -240,18 +272,18 @@ int history_search(const char *term, char results[][HIST_MAX_CMD_LEN], int max_r
     /* Collect all commands sharing this maximum LCS length (most recent first) */
     int count = 0;
     for (int i = total - 1; i >= 0 && count < max_results; i--) {
-        int lcs = longest_common_substring(term, g_history.shm->entries[i]);
+        int lcs = longest_common_substring(term, history_entry(i));
         if (lcs == max_lcs) {
             /* Avoid duplicate consecutive results in list */
             bool already_added = false;
             for (int k = 0; k < count; k++) {
-                if (strcmp(results[k], g_history.shm->entries[i]) == 0) {
+                if (strcmp(results[k], history_entry(i)) == 0) {
                     already_added = true;
                     break;
                 }
             }
             if (!already_added) {
-                strncpy(results[count], g_history.shm->entries[i], HIST_MAX_CMD_LEN - 1);
+                strncpy(results[count], history_entry(i), HIST_MAX_CMD_LEN - 1);
                 results[count][HIST_MAX_CMD_LEN - 1] = '\0';
                 count++;
             }

@@ -41,6 +41,16 @@ static bool is_directory(const char *path) {
     return false;
 }
 
+static bool replace_word(char *line, int *cursor, int start, int end, const char *completion) {
+    size_t len = strlen(completion);
+    size_t tail = strlen(line + end);
+    if ((size_t)start + len + tail >= MAX_LINE_LEN) return false;
+    memmove(line + start + len, line + end, tail + 1);
+    memcpy(line + start, completion, len);
+    *cursor = start + (int)len;
+    return true;
+}
+
 /* Complete the word before the cursor or prepare numbered choices for matches. */
 bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, int *cursor, char *hint_out, size_t hint_len) {
     if (!ac || !line || !cursor || *cursor < 0) return false;
@@ -119,17 +129,7 @@ bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, in
         char completion[512];
         snprintf(completion, sizeof(completion), "%s%s%s", ac->dir_part, ac->matches[0], is_dir ? "/" : " ");
 
-        int comp_len = strlen(completion);
-        char rest[MAX_LINE_LEN];
-        strncpy(rest, line + cur, sizeof(rest) - 1);
-        rest[sizeof(rest) - 1] = '\0';
-
-        line[start] = '\0';
-        strncat(line, completion, MAX_LINE_LEN - strlen(line) - 1);
-        strncat(line, rest, MAX_LINE_LEN - strlen(line) - 1);
-
-        *cursor = start + comp_len;
-        return true;
+        return replace_word(line, cursor, start, cur, completion);
     }
 
     /* Multiple matches */
@@ -140,17 +140,7 @@ bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, in
     if (lcp_len > prefix_len) {
         char completion[512];
         snprintf(completion, sizeof(completion), "%s%s", ac->dir_part, lcp);
-        int comp_len = strlen(completion);
-
-        char rest[MAX_LINE_LEN];
-        strncpy(rest, line + cur, sizeof(rest) - 1);
-        rest[sizeof(rest) - 1] = '\0';
-
-        line[start] = '\0';
-        strncat(line, completion, MAX_LINE_LEN - strlen(line) - 1);
-        strncat(line, rest, MAX_LINE_LEN - strlen(line) - 1);
-
-        *cursor = start + comp_len;
+        if (!replace_word(line, cursor, start, cur, completion)) return false;
         ac->word_end = *cursor;
         strncpy(ac->prefix, lcp, sizeof(ac->prefix) - 1);
     }
@@ -177,7 +167,7 @@ bool autocomplete_handle_key(AutocompleteState *ac, char c, char *line, int *cur
     if (!ac || !ac->is_selecting || !line || !cursor) return false;
 
     if (c >= '1' && c <= '9') {
-        int idx = c - '1';
+        int idx = ac->page_start + c - '1';
         if (idx < ac->match_count) {
             char search_dir[PATH_MAX];
             /* Resolve relative choices against the tab directory used for matching. */
@@ -193,19 +183,9 @@ bool autocomplete_handle_key(AutocompleteState *ac, char c, char *line, int *cur
 
             char completion[512];
             snprintf(completion, sizeof(completion), "%s%s%s", ac->dir_part, ac->matches[idx], is_dir ? "/" : " ");
-            int comp_len = strlen(completion);
-
-            char rest[MAX_LINE_LEN];
-            strncpy(rest, line + ac->word_end, sizeof(rest) - 1);
-            rest[sizeof(rest) - 1] = '\0';
-
-            line[ac->word_start] = '\0';
-            strncat(line, completion, MAX_LINE_LEN - strlen(line) - 1);
-            strncat(line, rest, MAX_LINE_LEN - strlen(line) - 1);
-
-            *cursor = ac->word_start + comp_len;
+            bool replaced = replace_word(line, cursor, ac->word_start, ac->word_end, completion);
             ac->is_selecting = false;
-            return true;
+            return replaced;
         }
     }
 

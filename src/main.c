@@ -39,7 +39,7 @@ int main(int argc, char **argv) {
     config_init(NULL);
 
     /* Initialize shared history */
-    history_init(mode);
+    if (!history_init(mode)) return 1;
 
     /* Initialize X11 GUI */
     if (!gui_init(mode)) {

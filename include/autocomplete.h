@@ -8,6 +8,7 @@
 typedef struct {
     char matches[MAX_AUTOCOMPLETE_MATCHES][256];
     int match_count;
+    int page_start;
     char prefix[256];
     char dir_part[PATH_MAX];
     char cwd[PATH_MAX];

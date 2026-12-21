@@ -85,7 +85,8 @@ static bool parse_key_combo(const char *combo, KeySym *out_sym, unsigned int *ou
         } else {
             c = tolower((unsigned char)c);
         }
-        *out_sym = XStringToKeysym(&c);
+        char key[] = {c, '\0'};
+        *out_sym = XStringToKeysym(key);
         if (*out_sym == NoSymbol) {
             *out_sym = (KeySym)(unsigned char)c;
         }
@@ -158,7 +159,7 @@ bool config_set_binding(const char *action_name, const char *combo_str, char *er
         return false;
     }
 
-    if (check_conflict(target, sym, mod)) {
+    if ((mod == ControlMask && (sym == XK_c || sym == XK_z)) || check_conflict(target, sym, mod)) {
         if (err_msg) snprintf(err_msg, err_len, "Conflict: key '%s' is already bound to another action", combo_str);
         return false;
     }
@@ -212,8 +213,7 @@ bool config_save(void) {
         fprintf(fp, "%s=%s\n", g_config.bindings[i].name, g_config.bindings[i].custom_combo);
     }
 
-    fclose(fp);
-    return true;
+    return fclose(fp) == 0;
 }
 
 /* Map an X11 key event to its configured action. */
@@ -227,7 +227,8 @@ KeyAction config_lookup(KeySym keysym, unsigned int state) {
             if (clean_state == b->modifiers) {
                 return b->action;
             }
-        } else if ((keysym >= 'A' && keysym <= 'Z') || (keysym >= 'a' && keysym <= 'z')) {
+        } else if (keysym <= UCHAR_MAX && b->keysym <= UCHAR_MAX &&
+                   isalpha((unsigned char)keysym) && isalpha((unsigned char)b->keysym)) {
             KeySym lower = tolower((int)keysym);
             KeySym b_lower = tolower((int)b->keysym);
             if (lower == b_lower && clean_state == b->modifiers) {

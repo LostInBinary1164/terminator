@@ -1,5 +1,6 @@
 #include "script.h"
 #include "shell.h"
+#include "tab.h"
 
 /* Initialize script variables, arguments, status, and script path. */
 void script_ctx_init(ScriptContext *ctx, const char *script_path, int argc, char **argv, int last_status) {
@@ -11,7 +12,7 @@ void script_ctx_init(ScriptContext *ctx, const char *script_path, int argc, char
         strncpy(ctx->script_path, script_path, sizeof(ctx->script_path) - 1);
     }
 
-    ctx->arg_count = argc;
+    ctx->arg_count = argc < 64 ? argc : 64;
     for (int i = 0; i < argc && i < 64; i++) {
         if (argv && argv[i]) {
             ctx->args[i] = strdup(argv[i]);
@@ -270,93 +271,102 @@ int script_evaluate_test(ScriptContext *ctx, const char *expr, const char *cwd) 
 }
 
 /* Detect lexical continuations without consuming separate if/then/fi script lines. */
-static bool script_needs_more_input(const char *line) {
-    bool single_quote = false, double_quote = false, backtick = false;
-    int substitution_depth = 0;
-    if (!line) return false;
-
-    for (size_t i = 0; line[i]; i++) {
-        char c = line[i];
-        if (c == '\\' && !single_quote && line[i + 1]) {
-            i++;
-            continue;
-        }
-        if (c == '\'' && !double_quote && !backtick) single_quote = !single_quote;
-        else if (c == '"' && !single_quote && !backtick) double_quote = !double_quote;
-        else if (c == '`' && !single_quote) backtick = !backtick;
-        else if (!single_quote && c == '$' && line[i + 1] == '(') {
-            substitution_depth++;
-            i++;
-        } else if (!single_quote && substitution_depth && c == '(') substitution_depth++;
-        else if (!single_quote && substitution_depth && c == ')') substitution_depth--;
-    }
-    size_t len = strlen(line);
-    size_t trailing_backslashes = 0;
-    while (len > 0 && line[len - 1] == '\\') {
-        trailing_backslashes++;
-        len--;
-    }
-    return single_quote || double_quote || backtick || substitution_depth > 0 ||
-           (trailing_backslashes % 2 != 0);
-}
-
 /* Check script conditional structure and bracket pairs before execution. */
 bool script_check_syntax(const char *content, char *err_buf, size_t err_len) {
     if (!content) return false;
-    if (script_needs_more_input(content)) {
-        if (err_buf) snprintf(err_buf, err_len, "unclosed quote or command substitution");
-        return false;
-    }
-    int if_depth = 0;
-
-    char *dup = strdup(content);
-    char *saveptr = NULL;
-    char *line = strtok_r(dup, "\n", &saveptr);
+    struct { bool needs_then, seen_else; } blocks[32];
+    size_t depth = 0;
+    char *copy = strdup(content);
+    if (!copy) return false;
+    char *rest = copy;
+    char *line;
     int line_num = 0;
-
-    while (line != NULL) {
+    const char *error = NULL;
+    while ((line = strsep(&rest, "\n"))) {
         line_num++;
         char *trimmed = trim_whitespace(line);
-        if (*trimmed == '#' || *trimmed == '\0') {
-            line = strtok_r(NULL, "\n", &saveptr);
-            continue;
-        }
+        if (!*trimmed || *trimmed == '#') continue;
 
-        if (strncmp(trimmed, "if ", 3) == 0 || strcmp(trimmed, "if") == 0) {
-            if_depth++;
-            if (strchr(trimmed, '[') && !strchr(trimmed, ']')) {
-                if (err_buf) snprintf(err_buf, err_len, "line %d: missing closing ']'", line_num);
-                free(dup);
-                return false;
+        if (!strncmp(trimmed, "if ", 3) || !strncmp(trimmed, "elif ", 5)) {
+            bool first = trimmed[0] == 'i';
+            if (first && depth < 32) {
+                blocks[depth].seen_else = false;
+                blocks[depth].needs_then = false;
+                depth++;
+            } else if (first || !depth || blocks[depth - 1].seen_else || blocks[depth - 1].needs_then) {
+                error = "unexpected conditional or too many nested blocks";
+                break;
             }
-        } else if (strncmp(trimmed, "elif ", 5) == 0) {
-            if (if_depth == 0) {
-                if (err_buf) snprintf(err_buf, err_len, "line %d: 'elif' without matching 'if'", line_num);
-                free(dup);
-                return false;
+            char *test = trim_whitespace(trimmed + (first ? 3 : 5));
+            if (*test != '[' || !strrchr(test, ']')) {
+                error = "expected a bracket test";
+                break;
             }
-        } else if (strcmp(trimmed, "else") == 0) {
-            if (if_depth == 0) {
-                if (err_buf) snprintf(err_buf, err_len, "line %d: 'else' without matching 'if'", line_num);
-                free(dup);
-                return false;
+            char *suffix = trim_whitespace(strrchr(test, ']') + 1);
+            if (!strcmp(suffix, "; then") || !strcmp(suffix, ";then")) {
+                blocks[depth - 1].needs_then = false;
+            } else if (!*suffix) {
+                blocks[depth - 1].needs_then = true;
+            } else {
+                error = "expected 'then' after test";
+                break;
             }
-        } else if (strcmp(trimmed, "fi") == 0) {
-            if (if_depth == 0) {
-                if (err_buf) snprintf(err_buf, err_len, "line %d: 'fi' without matching 'if'", line_num);
-                free(dup);
-                return false;
+        } else if (!strcmp(trimmed, "then")) {
+            if (!depth || !blocks[depth - 1].needs_then) {
+                error = "unexpected 'then'";
+                break;
             }
-            if_depth--;
+            blocks[depth - 1].needs_then = false;
+        } else if (depth && blocks[depth - 1].needs_then) {
+            error = "expected 'then'";
+            break;
+        } else if (!strcmp(trimmed, "else")) {
+            if (!depth || blocks[depth - 1].seen_else) {
+                error = "unexpected 'else'";
+                break;
+            }
+            blocks[depth - 1].seen_else = true;
+        } else if (!strcmp(trimmed, "fi")) {
+            if (!depth) {
+                error = "unexpected 'fi'";
+                break;
+            }
+            depth--;
+        } else {
+            char logical[MAX_CMD_LEN];
+            size_t used = strlen(trimmed);
+            if (used >= sizeof(logical)) {
+                error = "command is too long";
+                break;
+            }
+            memcpy(logical, trimmed, used + 1);
+            while (shell_has_open_syntax(logical)) {
+                char *next = strsep(&rest, "\n");
+                if (!next) {
+                    error = "unfinished command";
+                    break;
+                }
+                size_t len = strlen(next);
+                if (used + len + 2 > sizeof(logical)) {
+                    error = "command is too long";
+                    break;
+                }
+                logical[used++] = '\n';
+                memcpy(logical + used, next, len + 1);
+                used += len;
+                line_num++;
+            }
+            if (error) break;
+            if (!shell_validate_operators(logical)) {
+                error = "incomplete pipeline or redirection";
+                break;
+            }
         }
-
-        line = strtok_r(NULL, "\n", &saveptr);
     }
-
-    free(dup);
-
-    if (if_depth > 0) {
-        if (err_buf) snprintf(err_buf, err_len, "unexpected end of file: missing 'fi'");
+    free(copy);
+    if (!error && depth) error = "unexpected end of file: missing 'fi'";
+    if (error) {
+        if (err_buf) snprintf(err_buf, err_len, "line %d: %s", line_num, error);
         return false;
     }
 
@@ -371,6 +381,15 @@ typedef struct {
 /* Validate a script, interpret supported statements, and send command output to out_fd. */
 int script_execute_file(const char *filepath, int argc, char **argv, int out_fd, const char *cwd, ScriptContext *opt_ctx, struct Tab *tab) {
     if (!filepath) return 1;
+    if (tab && tab->script_depth >= 32) {
+        dprintf(out_fd, "terminator: too many nested scripts\n");
+        return 1;
+    }
+    struct stat file_info;
+    if (stat(filepath, &file_info) < 0 || !S_ISREG(file_info.st_mode)) {
+        dprintf(out_fd, "terminator: %s: expected a regular script file\n", filepath);
+        return 1;
+    }
 
     FILE *fp = fopen(filepath, "r");
     if (!fp) {
@@ -380,18 +399,30 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
         return 1;
     }
 
-    fseek(fp, 0, SEEK_END);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return 1;
+    }
     long fsize = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-
-    char *content = (char *)malloc(fsize + 1);
+    if (fsize < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return 1;
+    }
+    char *content = malloc((size_t)fsize + 1);
     if (!content) {
         fclose(fp);
         return 1;
     }
-    size_t read_bytes = fread(content, 1, fsize, fp);
-    content[read_bytes] = '\0';
+    size_t read_bytes = fread(content, 1, (size_t)fsize, fp);
+    bool read_error = ferror(fp) || memchr(content, '\0', read_bytes);
     fclose(fp);
+    if (read_error) {
+        dprintf(out_fd, "terminator: %s: invalid script file\n", filepath);
+        free(content);
+        return 2;
+    }
+    content[read_bytes] = '\0';
+    shell_normalize_script(content);
 
     char err_buf[256];
     if (!script_check_syntax(content, err_buf, sizeof(err_buf))) {
@@ -421,22 +452,29 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
         if (saved_arg_count > 64) saved_arg_count = 64;
         for (int i = 0; i < saved_arg_count; i++) saved_args[i] = ctx->args[i];
         strncpy(saved_script_path, ctx->script_path, sizeof(saved_script_path) - 1);
-        for (int i = 0; i < ctx->arg_count && i < 64; i++) free(ctx->args[i]);
         memset(ctx->args, 0, sizeof(ctx->args));
         ctx->arg_count = argc < 64 ? argc : 64;
         for (int i = 0; i < ctx->arg_count; i++) ctx->args[i] = argv && argv[i] ? strdup(argv[i]) : NULL;
         strncpy(ctx->script_path, filepath, sizeof(ctx->script_path) - 1);
     }
 
+    ScriptContext *saved_context = tab ? tab->active_script : NULL;
+    char saved_cwd[PATH_MAX];
+    if (tab) {
+        tab->active_script = ctx;
+        tab->script_depth++;
+        ctx->last_exit_status = tab->last_exit_status;
+        if (local_ctx) memcpy(saved_cwd, tab->cwd, sizeof(saved_cwd));
+    }
     IfBlockState if_stack[32];
     int if_top = -1;
 
-    char *saveptr = NULL;
-    char *line = strtok_r(content, "\n", &saveptr);
+    char *saveptr = content;
+    char *line = strsep(&saveptr, "\n");
     int script_exit_code = 0;
     bool should_exit = false;
 
-    while (line != NULL && !should_exit) {
+    while (line != NULL && !should_exit && !(tab && tab->control && tab->control->closing)) {
         char logical_line[MAX_CMD_LEN];
         size_t logical_len = strlen(line);
         if (logical_len >= sizeof(logical_line)) logical_len = sizeof(logical_line) - 1;
@@ -444,8 +482,8 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
         logical_line[logical_len] = '\0';
 
         /* Keep quoted or substituted text together as one logical script command. */
-        while (script_needs_more_input(logical_line)) {
-            char *continuation = strtok_r(NULL, "\n", &saveptr);
+        while (shell_has_open_syntax(logical_line)) {
+            char *continuation = strsep(&saveptr, "\n");
             if (!continuation) break;
             size_t continuation_len = strlen(continuation);
             if (logical_len + continuation_len + 2 >= sizeof(logical_line)) break;
@@ -457,7 +495,7 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
 
         /* Skip comments and empty lines */
         if (*trimmed == '#' || *trimmed == '\0') {
-            line = strtok_r(NULL, "\n", &saveptr);
+            line = strsep(&saveptr, "\n");
             continue;
         }
 
@@ -488,7 +526,7 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
 
             if_top++;
             if (currently_active) {
-                int test_res = script_evaluate_test(ctx, cond_part, cwd);
+                int test_res = script_evaluate_test(ctx, cond_part, tab ? tab->cwd : cwd);
                 if (test_res == 0) {
                     if_stack[if_top].branch_taken = true;
                     if_stack[if_top].active = true;
@@ -501,7 +539,7 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
                 if_stack[if_top].active = false;
             }
 
-            line = strtok_r(NULL, "\n", &saveptr);
+            line = strsep(&saveptr, "\n");
             continue;
         } else if (strncmp(trimmed, "elif ", 5) == 0) {
             char *cond_start = trimmed + 4;
@@ -528,7 +566,7 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
             }
 
             if (parent_active && !if_stack[if_top].branch_taken) {
-                int test_res = script_evaluate_test(ctx, cond_part, cwd);
+                int test_res = script_evaluate_test(ctx, cond_part, tab ? tab->cwd : cwd);
                 if (test_res == 0) {
                     if_stack[if_top].branch_taken = true;
                     if_stack[if_top].active = true;
@@ -539,7 +577,7 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
                 if_stack[if_top].active = false;
             }
 
-            line = strtok_r(NULL, "\n", &saveptr);
+            line = strsep(&saveptr, "\n");
             continue;
         } else if (strcmp(trimmed, "else") == 0) {
             bool parent_active = true;
@@ -557,63 +595,59 @@ int script_execute_file(const char *filepath, int argc, char **argv, int out_fd,
                 if_stack[if_top].active = false;
             }
 
-            line = strtok_r(NULL, "\n", &saveptr);
+            line = strsep(&saveptr, "\n");
             continue;
         } else if (strcmp(trimmed, "then") == 0) {
-            line = strtok_r(NULL, "\n", &saveptr);
+            line = strsep(&saveptr, "\n");
             continue;
         } else if (strcmp(trimmed, "fi") == 0) {
             if (if_top >= 0) {
                 if_top--;
             }
-            line = strtok_r(NULL, "\n", &saveptr);
+            line = strsep(&saveptr, "\n");
             continue;
         }
 
         if (currently_active) {
-            char expanded_cmd[MAX_CMD_LEN];
-            script_expand_line(ctx, trimmed, expanded_cmd, sizeof(expanded_cmd));
-            char *clean_cmd = trim_whitespace(expanded_cmd);
-
-            /* Check exit command */
-            if (strncmp(clean_cmd, "exit", 4) == 0 && (clean_cmd[4] == '\0' || isspace((unsigned char)clean_cmd[4]))) {
-                char *arg = trim_whitespace(clean_cmd + 4);
-                script_exit_code = (*arg) ? atoi(arg) : ctx->last_exit_status;
-                should_exit = true;
+            if (!strncmp(trimmed, "exit", 4) && (!trimmed[4] || isspace((unsigned char)trimmed[4]))) {
+                char expanded[MAX_CMD_LEN];
+                shell_expand_line(trimmed + 4, expanded, sizeof(expanded), cwd, out_fd, tab, ctx);
+                char *arg = trim_whitespace(expanded);
+                shell_unquote_word(arg);
+                script_exit_code = (*arg ? strtol(arg, NULL, 10) : ctx->last_exit_status) & 255;
                 break;
             }
 
-            /* Check variable assignment: VAR=value */
-            char *eq = strchr(clean_cmd, '=');
-            if (eq && eq > clean_cmd && isalpha((unsigned char)clean_cmd[0])) {
-                bool is_assignment = true;
-                for (char *c = clean_cmd; c < eq; c++) {
-                    if (!isalnum((unsigned char)*c) && *c != '_') {
-                        is_assignment = false;
-                        break;
-                    }
-                }
-                if (is_assignment) {
-                    *eq = '\0';
-                    char *vname = clean_cmd;
-                    char *vval = eq + 1;
-                    unquote(vval);
-                    script_set_var(ctx, vname, vval);
-                    line = strtok_r(NULL, "\n", &saveptr);
-                    continue;
-                }
+            char *name_end = trimmed;
+            if (isalpha((unsigned char)*name_end) || *name_end == '_') {
+                while (isalnum((unsigned char)*name_end) || *name_end == '_') name_end++;
+            }
+            if (name_end > trimmed && *name_end == '=') {
+                *name_end = '\0';
+                char value[MAX_CMD_LEN];
+                shell_expand_line(name_end + 1, value, sizeof(value), cwd, out_fd, tab, ctx);
+                shell_unquote_word(value);
+                script_set_var(ctx, trimmed, value);
+                line = strsep(&saveptr, "\n");
+                continue;
             }
 
             /* Execute line via shell */
-            int res = shell_execute_line(clean_cmd, out_fd, -1, tab);
+            int res = shell_execute_line(trimmed, out_fd, tab ? tab->command_input_fd : -1, tab);
+            if (tab) tab->last_exit_status = res;
             ctx->last_exit_status = res;
             script_exit_code = res;
         }
 
-        line = strtok_r(NULL, "\n", &saveptr);
+        line = strsep(&saveptr, "\n");
     }
 
     free(content);
+    if (tab) {
+        tab->active_script = saved_context;
+        tab->script_depth--;
+        if (local_ctx) memcpy(tab->cwd, saved_cwd, sizeof(saved_cwd));
+    }
     if (local_ctx) {
         script_ctx_free(local_ctx);
         free(local_ctx);

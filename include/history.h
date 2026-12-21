@@ -3,10 +3,11 @@
 
 #include "common.h"
 
-#define HIST_MAX_CMD_LEN 512
+#define HIST_MAX_CMD_LEN MAX_CMD_LEN
 
 typedef struct {
     int total_entries;
+    int first;
     char entries[HISTORY_MAX_ENTRIES][HIST_MAX_CMD_LEN];
 } SharedHistory;
 
@@ -22,7 +23,7 @@ typedef struct {
 
 extern HistoryManager g_history;
 
-void history_init(ExecMode mode);
+bool history_init(ExecMode mode);
 void history_add(const char *cmd);
 int history_count(void);
 bool history_get(int index, char *output, size_t output_len);

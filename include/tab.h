@@ -10,12 +10,17 @@ typedef struct Tab {
     int id;
     char title[128];
     char cwd[PATH_MAX];
+    char display_cwd[PATH_MAX];
     int last_exit_status;
 
     /* Text buffer */
     char *lines[MAX_BUFFER_LINES];
     int line_count;
     int scroll_offset;
+    char output_line[MAX_LINE_LEN];
+    size_t output_len;
+    int escape_state;
+    bool output_cr;
 
     /* Input editing */
     char input_line[MAX_LINE_LEN];
@@ -42,27 +47,41 @@ typedef struct Tab {
 
     /* Script environment variables */
     ScriptContext script_ctx;
+    ScriptContext *active_script;
+    unsigned script_depth;
 
     /* IPC / Threading */
     pthread_t thread;
     pid_t tab_pid;
     int to_tab_pipe[2];   /* GUI writes [1] -> Tab reads [0] */
     int from_tab_pipe[2]; /* Tab writes [1] -> GUI reads [0] */
-    bool is_closed;
+    bool exit_requested; /* Worker only. */
+    bool is_closed;      /* GUI only. */
+    bool awaiting_command;
+    int command_input_fd; /* Worker owns this end. */
+    int command_input_write; /* GUI owns this end. */
 } Tab;
 
 typedef struct TabControl {
-    volatile sig_atomic_t fg_pid;
-    volatile sig_atomic_t multiwatch_cancel;
+    atomic_int fg_pid;
+    atomic_bool cancel;
+    atomic_bool capturing;
+    atomic_bool closing;
+    atomic_bool busy;
+    atomic_bool done;
+    char command[MAX_CMD_LEN];
+    char cwd[PATH_MAX];
 } TabControl;
 
-Tab *tab_create(int id, ExecMode mode, const char *initial_cwd);
+Tab *tab_create(int id, ExecMode mode, const char *initial_cwd, Tab *const *existing, int count);
 void tab_destroy(Tab *tab, ExecMode mode);
-void tab_append_output(Tab *tab, const char *text);
+void tab_append_output(Tab *tab, const char *text, size_t len);
+void tab_flush_output(Tab *tab);
 void tab_append_line(Tab *tab, const char *line);
 void tab_clear_screen(Tab *tab);
 void tab_update_title(Tab *tab);
-void tab_send_input(Tab *tab, const char *data, size_t len);
+bool tab_send_input(Tab *tab, const char *command);
+void tab_set_foreground(Tab *tab, pid_t pgid);
 void *tab_thread_worker(void *arg);
 void tab_process_worker(Tab *tab);
 

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "history.h"
 #include "shell.h"
+#include <poll.h>
 
 Gui g_gui;
 
@@ -63,6 +64,9 @@ bool gui_init(ExecMode mode) {
         g_gui.col_bg
     );
 
+    g_gui.atom_wm_delete = XInternAtom(g_gui.dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(g_gui.dpy, g_gui.win, &g_gui.atom_wm_delete, 1);
+
     /* Set window title and properties */
     XStoreName(g_gui.dpy, g_gui.win, "Terminator");
     XClassHint class_hint = { "terminator", "Terminator" };
@@ -71,7 +75,7 @@ bool gui_init(ExecMode mode) {
     /* Select input events */
     XSelectInput(g_gui.dpy, g_gui.win,
                  ExposureMask | KeyPressMask | ButtonPressMask |
-                 ButtonReleaseMask | PointerMotionMask |
+                 ButtonReleaseMask | Button1MotionMask |
                  StructureNotifyMask | FocusChangeMask);
 
     /* Load font */
@@ -83,15 +87,17 @@ bool gui_init(ExecMode mode) {
         g_gui.font = XLoadQueryFont(g_gui.dpy, "*");
     }
 
-    if (g_gui.font) {
+    if (!g_gui.font) {
+        fprintf(stderr, "terminator: no usable X11 font\n");
+        gui_cleanup();
+        return false;
+    }
+
+    {
         g_gui.font_ascent = g_gui.font->ascent;
         g_gui.char_height = g_gui.font->ascent + g_gui.font->descent + 3;
         g_gui.char_width = XTextWidth(g_gui.font, "W", 1);
         if (g_gui.char_width <= 0) g_gui.char_width = 8;
-    } else {
-        g_gui.font_ascent = 12;
-        g_gui.char_height = 16;
-        g_gui.char_width = 8;
     }
 
     g_gui.tab_bar_height = g_gui.char_height + 12;
@@ -114,7 +120,10 @@ bool gui_init(ExecMode mode) {
 
     /* Create initial tab */
     gui_new_tab();
-
+    if (!g_gui.tab_count) {
+        gui_cleanup();
+        return false;
+    }
     return true;
 }
 
@@ -124,12 +133,13 @@ void gui_new_tab(void) {
 
     const char *initial_cwd = NULL;
     if (g_gui.tab_count > 0 && g_gui.tabs[g_gui.active_tab_idx]) {
-        initial_cwd = g_gui.tabs[g_gui.active_tab_idx]->cwd;
+        initial_cwd = g_gui.tabs[g_gui.active_tab_idx]->display_cwd;
     }
 
-    Tab *tab = tab_create(g_gui.next_tab_id++, g_gui.exec_mode, initial_cwd);
+    Tab *tab = tab_create(g_gui.next_tab_id++, g_gui.exec_mode, initial_cwd, g_gui.tabs, g_gui.tab_count);
     if (!tab) return;
 
+    g_gui.has_selection = g_gui.selecting_text = false;
     g_gui.tabs[g_gui.tab_count] = tab;
     g_gui.active_tab_idx = g_gui.tab_count;
     g_gui.tab_count++;
@@ -364,15 +374,23 @@ void gui_redraw(void) {
         draw_y += g_gui.char_height;
     }
 
+    if (tab->output_len && !tab->scroll_offset && draw_y + g_gui.char_height < g_gui.win_height) {
+        XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y,
+                    tab->output_line, (int)tab->output_len);
+        draw_y += g_gui.char_height;
+    }
+
     /* Draw autocomplete suggestions if active */
     if (tab->autocomplete.is_selecting) {
         char hint_buf[512] = {0};
-        for (int i = 0; i < tab->autocomplete.match_count && i < 9; i++) {
+        int start = tab->autocomplete.page_start;
+        for (int i = start; i < tab->autocomplete.match_count && i < start + 9; i++) {
             char item[64];
-            snprintf(item, sizeof(item), "%d. %s  ", i + 1, tab->autocomplete.matches[i]);
+            snprintf(item, sizeof(item), "%d. %s  ", i - start + 1, tab->autocomplete.matches[i]);
             strncat(hint_buf, item, sizeof(hint_buf) - strlen(hint_buf) - 1);
         }
-        strncat(hint_buf, "<- press number", sizeof(hint_buf) - strlen(hint_buf) - 1);
+        const char *hint = tab->autocomplete.match_count > 9 ? "Tab for more" : "<- press number";
+        strncat(hint_buf, hint, sizeof(hint_buf) - strlen(hint_buf) - 1);
 
         XSetForeground(g_gui.dpy, g_gui.gc, g_gui.col_highlight);
         XDrawString(g_gui.dpy, g_gui.backbuffer, g_gui.gc, 10, draw_y, hint_buf, strlen(hint_buf));
@@ -381,7 +399,9 @@ void gui_redraw(void) {
 
     /* Draw prompt and input line */
     char prompt[128];
-    if (tab->in_hist_search) {
+    if (tab->awaiting_command && !tab->in_hist_search) {
+        prompt[0] = '\0';
+    } else if (tab->in_hist_search) {
         snprintf(prompt, sizeof(prompt), "Enter search term: ");
     } else if (tab->in_multiline) {
         snprintf(prompt, sizeof(prompt), "> ");
@@ -450,7 +470,7 @@ static bool selection_position(Tab *tab, int x, int y, int *line_out, int *col_o
 
 /* Copy the selected scrollback range, preserving line breaks. */
 static bool copy_active_text_selection(void) {
-    if (!g_gui.has_selection || g_gui.selection_tab_idx < 0 || g_gui.selection_tab_idx >= g_gui.tab_count) return false;
+    if (!g_gui.has_selection || g_gui.selection_tab_idx != g_gui.active_tab_idx || g_gui.selection_tab_idx < 0 || g_gui.selection_tab_idx >= g_gui.tab_count) return false;
     Tab *tab = g_gui.tabs[g_gui.selection_tab_idx];
     if (!tab || tab->line_count == 0) return false;
 
@@ -524,6 +544,7 @@ static void handle_click(int x, int y, int button) {
             Tab *tab = g_gui.tabs[g_gui.active_tab_idx];
             if (button == Button1) {
                 int line, col;
+                bool had_selection = g_gui.has_selection;
                 g_gui.has_selection = false;
                 if (selection_position(tab, x, y, &line, &col)) {
                     g_gui.selecting_text = true;
@@ -533,6 +554,7 @@ static void handle_click(int x, int y, int button) {
                 } else {
                     g_gui.selecting_text = false;
                 }
+                if (had_selection) gui_redraw();
             } else if (button == Button4) {
                 /* Scroll up */
                 if (tab->scroll_offset + 3 < tab->line_count) {
@@ -577,8 +599,31 @@ static void handle_enter_key(Tab *tab) {
         return;
     }
 
+    if (tab->awaiting_command) {
+        if (tab->command_input_write >= 0) {
+            char input[MAX_LINE_LEN + 1];
+            int len = snprintf(input, sizeof(input), "%s\n", tab->input_line);
+            if (write(tab->command_input_write, input, len) == len) {
+                tab_flush_output(tab);
+                tab_append_line(tab, tab->input_line);
+                tab->input_line[0] = '\0';
+                tab->cursor_pos = 0;
+                gui_redraw();
+            }
+        }
+        return;
+    }
+
     /* Normal command execution or multiline continuation */
     if (tab->in_multiline) {
+        if (strlen(tab->multiline_buf) + strlen(tab->input_line) + 2 > sizeof(tab->multiline_buf)) {
+            tab_append_line(tab, "terminator: command is too long");
+            tab->in_multiline = false;
+            tab->multiline_buf[0] = tab->input_line[0] = '\0';
+            tab->cursor_pos = 0;
+            gui_redraw();
+            return;
+        }
         strncat(tab->multiline_buf, "\n", sizeof(tab->multiline_buf) - strlen(tab->multiline_buf) - 1);
         strncat(tab->multiline_buf, tab->input_line, sizeof(tab->multiline_buf) - strlen(tab->multiline_buf) - 1);
 
@@ -617,9 +662,22 @@ static void handle_enter_key(Tab *tab) {
     tab->hist_browse_idx = -1;
     tab->autocomplete.is_selecting = false;
 
-    /* Write command to tab pipe */
-    strncat(full_cmd, "\n", sizeof(full_cmd) - strlen(full_cmd) - 1);
-    tab_send_input(tab, full_cmd, strlen(full_cmd));
+    char *command = trim_whitespace(full_cmd);
+    if (!strncmp(command, "bindkey", 7) && (command[7] == '\0' || isspace((unsigned char)command[7]))) {
+        char action[128], combo[128], extra;
+        char error[256];
+        if (sscanf(command + 7, "%127s %127s %c", action, combo, &extra) != 2) {
+            tab_append_line(tab, "Usage: bindkey ACTION KeyCombo");
+        } else if (!config_set_binding(action, combo, error, sizeof(error))) {
+            tab_append_line(tab, error);
+        } else if (!config_save()) {
+            tab_append_line(tab, "terminator: updated binding could not be saved");
+        } else {
+            tab_append_line(tab, "Key binding updated and saved.");
+        }
+    } else if (*command && !tab_send_input(tab, full_cmd)) {
+        tab_append_line(tab, "terminator: could not send command to tab");
+    }
 
     gui_redraw();
 }
@@ -635,12 +693,11 @@ static void handle_keypress(XKeyEvent *ev) {
     int char_count = XLookupString(ev, str_buf, sizeof(str_buf) - 1, &keysym, NULL);
 
     /* 1. Signals: Ctrl+C and Ctrl+Z */
-    if ((ev->state & ControlMask) && (keysym == XK_c || keysym == XK_C)) {
-        if (tab->control && tab->control->fg_pid > 0) {
-            kill(-(pid_t)tab->control->fg_pid, SIGINT);
-        } else if (tab->control && tab->control->multiwatch_cancel == 0) {
-            tab->control->multiwatch_cancel = 1;
-        }
+    if ((ev->state & (ControlMask | ShiftMask | Mod1Mask)) == ControlMask &&
+        (keysym == XK_c || keysym == XK_C)) {
+        if (tab->awaiting_command) tab->control->cancel = true;
+        pid_t pgid = tab->control->fg_pid;
+        if (pgid > 0) kill(-pgid, SIGINT);
         tab->in_hist_search = false;
         tab->in_multiline = false;
         tab->multiline_buf[0] = '\0';
@@ -652,16 +709,23 @@ static void handle_keypress(XKeyEvent *ev) {
         return;
     }
 
-    if ((ev->state & ControlMask) && (keysym == XK_z || keysym == XK_Z)) {
-        if (tab->control && tab->control->fg_pid > 0) {
-            kill(-(pid_t)tab->control->fg_pid, SIGTSTP);
-        }
+    if ((ev->state & (ControlMask | ShiftMask | Mod1Mask)) == ControlMask &&
+        (keysym == XK_z || keysym == XK_Z)) {
+        pid_t pgid = tab->control->fg_pid;
+        if (pgid > 0 && !tab->control->capturing) kill(-pgid, SIGTSTP);
         gui_redraw();
         return;
     }
 
     /* 2. Autocomplete number selection */
     if (tab->autocomplete.is_selecting) {
+        if (keysym == XK_Tab && !(ev->state & (ControlMask | ShiftMask | Mod1Mask))) {
+            tab->autocomplete.page_start += 9;
+            if (tab->autocomplete.page_start >= tab->autocomplete.match_count)
+                tab->autocomplete.page_start = 0;
+            gui_redraw();
+            return;
+        }
         if (char_count == 1 && str_buf[0] >= '1' && str_buf[0] <= '9') {
             if (autocomplete_handle_key(&tab->autocomplete, str_buf[0], tab->input_line, &tab->cursor_pos)) {
                 gui_redraw();
@@ -699,11 +763,15 @@ static void handle_keypress(XKeyEvent *ev) {
         gui_redraw();
         return;
     } else if (action == ACTION_CLEAR_SCREEN) {
+        g_gui.has_selection = g_gui.selecting_text = false;
         tab_clear_screen(tab);
         gui_redraw();
         return;
     } else if (action == ACTION_EOF_OR_EXIT) {
-        if (strlen(tab->input_line) == 0) {
+        if (tab->awaiting_command && tab->input_line[0] == '\0') {
+            if (tab->command_input_write >= 0) close(tab->command_input_write);
+            tab->command_input_write = -1;
+        } else if (tab->input_line[0] == '\0') {
             gui_close_tab(g_gui.active_tab_idx);
         } else {
             /* Delete char under cursor */
@@ -803,7 +871,7 @@ static void handle_keypress(XKeyEvent *ev) {
     if (keysym == XK_Tab) {
         if (!tab->in_hist_search) {
             char hint[512] = {0};
-            if (autocomplete_trigger(&tab->autocomplete, tab->cwd, tab->input_line, &tab->cursor_pos, hint, sizeof(hint))) {
+            if (autocomplete_trigger(&tab->autocomplete, tab->display_cwd, tab->input_line, &tab->cursor_pos, hint, sizeof(hint))) {
                 gui_redraw();
             }
         }
@@ -922,19 +990,19 @@ void gui_run(void) {
                     reply.requestor = req->requestor;
                     reply.selection = req->selection;
                     reply.target = req->target;
-                    reply.property = req->property;
+                    reply.property = req->property == None ? req->target : req->property;
                     reply.time = req->time;
 
                     if (req->target == XA_STRING || req->target == g_gui.atom_utf8_string) {
-                        XChangeProperty(g_gui.dpy, req->requestor, req->property,
+                        XChangeProperty(g_gui.dpy, req->requestor, reply.property,
                                         req->target, 8, PropModeReplace,
                                         (unsigned char *)g_gui.clipboard_buffer,
                                         strlen(g_gui.clipboard_buffer));
                     } else if (req->target == g_gui.atom_targets) {
-                        Atom targets[] = { XA_STRING, g_gui.atom_utf8_string };
-                        XChangeProperty(g_gui.dpy, req->requestor, req->property,
+                        Atom targets[] = { g_gui.atom_targets, XA_STRING, g_gui.atom_utf8_string };
+                        XChangeProperty(g_gui.dpy, req->requestor, reply.property,
                                         XA_ATOM, 32, PropModeReplace,
-                                        (unsigned char *)targets, 2);
+                                        (unsigned char *)targets, 3);
                     } else {
                         reply.property = None;
                     }
@@ -969,30 +1037,29 @@ void gui_run(void) {
                     if (data) XFree(data);
                     break;
                 }
+                case ClientMessage:
+                    if (ev.xclient.format == 32 &&
+                        (Atom)ev.xclient.data.l[0] == g_gui.atom_wm_delete)
+                        g_gui.running = false;
+                    break;
                 case DestroyNotify:
+                    g_gui.win = None;
                     g_gui.running = false;
                     break;
             }
         }
 
+        if (!g_gui.running) break;
+
         /* Non-busy waiting: wait on X11 connection and tab pipes */
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(x11_fd, &rfds);
-        int max_fd = x11_fd;
-
+        struct pollfd streams[MAX_TABS + 1];
+        streams[0] = (struct pollfd){ .fd = x11_fd, .events = POLLIN };
         for (int i = 0; i < g_gui.tab_count; i++) {
-            Tab *t = g_gui.tabs[i];
-            if (t && !t->is_closed && t->from_tab_pipe[0] >= 0) {
-                FD_SET(t->from_tab_pipe[0], &rfds);
-                if (t->from_tab_pipe[0] > max_fd) {
-                    max_fd = t->from_tab_pipe[0];
-                }
-            }
+            streams[i + 1] = (struct pollfd){
+                .fd = g_gui.tabs[i]->from_tab_pipe[0], .events = POLLIN
+            };
         }
-
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 }; /* 20 ms */
-        int sel = select(max_fd + 1, &rfds, NULL, NULL, &tv);
+        int ready = poll(streams, g_gui.tab_count + 1, 20);
 
         bool need_redraw = false;
 
@@ -1001,28 +1068,32 @@ void gui_run(void) {
             Tab *t = g_gui.tabs[i];
             if (!t || t->is_closed) continue;
 
-            if (sel > 0 && FD_ISSET(t->from_tab_pipe[0], &rfds)) {
+            bool complete = t->awaiting_command && !atomic_load(&t->control->busy);
+            if (complete || (ready > 0 && streams[i + 1].revents)) {
                 char buf[4096];
-                ssize_t n = read(t->from_tab_pipe[0], buf, sizeof(buf) - 1);
-                if (n > 0) {
-                    buf[n] = '\0';
-                    char *sentinel = strchr(buf, '\x1E');
-                    if (sentinel) {
-                        *sentinel = '\0';
-                        tab_append_output(t, buf);
-                        if (sentinel + 1 < buf + n) {
-                            tab_append_output(t, sentinel + 1);
-                        }
-                    } else {
-                        tab_append_output(t, buf);
+                for (int chunk = 0; chunk < 16; chunk++) {
+                    ssize_t n = read(t->from_tab_pipe[0], buf, sizeof(buf));
+                    if (n <= 0) {
+                        if (n == 0) t->is_closed = true;
+                        break;
                     }
-                    if (i == g_gui.active_tab_idx) {
-                        need_redraw = true;
-                    }
-                } else if (n == 0) {
-                    t->is_closed = true;
+                    if (t->line_count == MAX_BUFFER_LINES && g_gui.selection_tab_idx == i)
+                        g_gui.has_selection = g_gui.selecting_text = false;
+                    tab_append_output(t, buf, (size_t)n);
+                    if (i == g_gui.active_tab_idx) need_redraw = true;
                 }
             }
+            if (complete) {
+                tab_flush_output(t);
+                if (t->command_input_write >= 0) close(t->command_input_write);
+                t->command_input_write = -1;
+                t->awaiting_command = false;
+                memcpy(t->display_cwd, t->control->cwd, sizeof(t->display_cwd));
+                tab_update_title(t);
+                need_redraw = true;
+            }
+            if (t->control->done || (t->tab_pid > 0 && waitpid(t->tab_pid, NULL, WNOHANG) == t->tab_pid))
+                t->is_closed = true;
         }
 
         /* Clean up closed tabs */

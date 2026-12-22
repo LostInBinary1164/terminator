@@ -204,16 +204,58 @@ bool shell_is_line_incomplete(const char *line) {
     return shell_has_open_syntax(line) || bash_parser_needs_more_input(line);
 }
 
+/* Give the subshell local variables without exporting them or changing the app's environment. */
+static char *substitution_script(const char *cmd, ScriptContext *ctx, int status) {
+    size_t size = strlen(cmd) + 64;
+    if (ctx) {
+        for (int i = 0; i < ctx->var_count; i++)
+            size += strlen(ctx->vars[i].name) + 4 * strlen(ctx->vars[i].value) + 4;
+    }
+    char *program = malloc(size);
+    if (!program) return NULL;
+    char *out = program;
+    if (ctx) {
+        for (int i = 0; i < ctx->var_count; i++) {
+            const ScriptVar *var = &ctx->vars[i];
+            size_t len = strlen(var->name);
+            if (!len || isdigit((unsigned char)var->name[0]) ||
+                strspn(var->name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789") != len)
+                continue;
+            memcpy(out, var->name, len);
+            out += len;
+            *out++ = '=';
+            *out++ = '\'';
+            for (const char *p = var->value; *p; p++) {
+                if (*p == '\'') {
+                    memcpy(out, "'\\''", 4);
+                    out += 4;
+                } else {
+                    *out++ = *p;
+                }
+            }
+            *out++ = '\'';
+            *out++ = '\n';
+        }
+    }
+    snprintf(out, size - (size_t)(out - program), "(exit %u)\n%s", (unsigned)status & 255, cmd);
+    return program;
+}
+
 /* Capture only standard output. Diagnostics go straight to the tab. */
 static void run_subshell_capture(const char *cmd, const char *cwd, int out_fd,
                                  Tab *tab, ScriptContext *ctx, char *output, size_t capacity) {
     output[0] = '\0';
-    char *argv[69] = {"sh", "-c", (char *)cmd, ctx ? ctx->script_path : "sh", NULL};
+    char *program = substitution_script(cmd, ctx, tab ? tab->last_exit_status : ctx ? ctx->last_exit_status : 0);
+    if (!program) return;
+    char *argv[69] = {"sh", "-c", program, ctx ? ctx->script_path : "sh", NULL};
     if (ctx) {
         for (int i = 0; i < ctx->arg_count; i++) argv[4 + i] = ctx->args[i];
     }
     int p[2];
-    if (pipe(p) < 0) return;
+    if (pipe(p) < 0) {
+        free(program);
+        return;
+    }
     pid_t pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
@@ -227,6 +269,7 @@ static void run_subshell_capture(const char *cmd, const char *cwd, int out_fd,
         execv("/bin/sh", argv);
         _exit(127);
     }
+    free(program);
     close(p[1]);
     if (pid < 0) {
         close(p[0]);
@@ -653,16 +696,77 @@ static int redirect_internal(const Command *cmd, const char *cwd, int out_fd, in
     return 0;
 }
 
+/* Retain Bash's compound syntax while running simple lists in the tab shell. */
+static bool simple_command_list(const char *line) {
+    const char *p = line;
+    while (*p) {
+        p += strspn(p, " \t\r\n;");
+        const char *first = p;
+        p += strcspn(p, " \t\r\n;(");
+        size_t len = (size_t)(p - first);
+        if (*p == '(' || *first == '{' || *first == '!' || memchr(first, '=', len)) return false;
+        const char *reserved[] = {"if", "for", "while", "until", "case", "select",
+                                  "function", "time", "coproc", "[["};
+        for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+            if (strlen(reserved[i]) == len && !strncmp(first, reserved[i], len)) return false;
+        }
+        const char *separator = command_separator(first, "&|<>\n;#");
+        while (separator && strchr("&|<>", *separator)) {
+            if (*separator == '&' || (*separator == '|' && separator[1] == '|') ||
+                (*separator == '<' && separator[1] == '<') ||
+                ((*separator == '<' || *separator == '>') && separator[1] == '('))
+                return false;
+            separator = command_separator(separator + 1, "&|<>\n;#");
+        }
+        if (separator && *separator == '#') separator = strchr(separator, '\n');
+        if (!separator) break;
+        p = separator + 1;
+    }
+    return true;
+}
+
+static int execute_command_list(const char *line, int out_fd, int in_fd, Tab *tab) {
+    int status = tab->last_exit_status;
+    while (*line && !tab->exit_requested && !(tab->control && tab->control->cancel)) {
+        const char *end = command_separator(line, "\n;#");
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char *command = strndup(line, len);
+        if (!command) return 1;
+        status = shell_execute_line(command, out_fd, in_fd, tab);
+        free(command);
+        tab->last_exit_status = status;
+        if (!end) break;
+        if (*end == '#') {
+            end = strchr(end, '\n');
+            if (!end) break;
+        }
+        line = end + 1;
+    }
+    return tab->control && tab->control->cancel ? 130 : status;
+}
+
+/* An escaped final space belongs to the last argument. */
+static char *trim_command(char *line) {
+    while (isspace((unsigned char)*line)) line++;
+    size_t len = strlen(line);
+    while (len && isspace((unsigned char)line[len - 1])) {
+        size_t slashes = 0;
+        while (len > slashes + 1 && line[len - slashes - 2] == '\\') slashes++;
+        if (slashes % 2) break;
+        line[--len] = '\0';
+    }
+    return line;
+}
+
 /* Expand and dispatch one command, including built-ins, pipelines, and redirections. */
 int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab) {
     if (!line) return 0;
     if (tab && tab->control && tab->control->closing) return 1;
 
-    /* Multiline input is a Bash program (quoted strings, compound commands,
-     * loops, functions, and other Bash syntax), so let Bash parse and run it.
-     */
-    const char *separator = command_separator(line, "\n;");
+    const char *separator = command_separator(line, "\n;#");
+    if (separator && *separator == '#') separator = strchr(separator, '\n');
     if (separator && (!tab || !tab->active_script)) {
+        if (tab && simple_command_list(line)) return execute_command_list(line, out_fd, in_fd, tab);
         return shell_execute_bash_block(line, out_fd, tab);
     }
 
@@ -695,7 +799,7 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
     }
     shell_expand_line(line, expanded, sizeof(expanded), cwd, out_fd, tab,
                       tab ? (tab->active_script ? tab->active_script : &tab->script_ctx) : NULL);
-    trimmed = trim_whitespace(expanded);
+    trimmed = trim_command(expanded);
     if (!*trimmed) return 0;
 
     /* Check if background job '&' */
@@ -706,7 +810,7 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
     if (tlen > 0 && trimmed[tlen - 1] == '&' && escapes % 2 == 0) {
         is_background = true;
         trimmed[tlen - 1] = '\0';
-        trimmed = trim_whitespace(trimmed);
+        trimmed = trim_command(trimmed);
     }
 
     /* Split pipeline: cmd1 | cmd2 | ... | cmdN */
@@ -736,13 +840,13 @@ int shell_execute_line(const char *line, int out_fd, int in_fd, struct Tab *tab)
             in_dq = !in_dq;
         } else if (*curr_pos == '|' && !in_sq && !in_dq) {
             *curr_pos = '\0';
-            pipe_parts[num_cmds++] = trim_whitespace(part_start);
+            pipe_parts[num_cmds++] = trim_command(part_start);
             part_start = curr_pos + 1;
         }
         curr_pos++;
     }
     if ((size_t)num_cmds < part_capacity) {
-        pipe_parts[num_cmds++] = trim_whitespace(part_start);
+        pipe_parts[num_cmds++] = trim_command(part_start);
     }
     for (int i = 0; i < num_cmds; i++) {
         if (!pipe_parts[i][0]) {

@@ -1,4 +1,5 @@
 #include "autocomplete.h"
+#include "shell.h"
 
 /* Clear autocomplete state for a newly created tab. */
 void autocomplete_init(AutocompleteState *ac) {
@@ -51,27 +52,66 @@ static bool replace_word(char *line, int *cursor, int start, int end, const char
     return true;
 }
 
+/* Find a shell word boundary without splitting escaped or quoted spaces. */
+static int word_start(const char *line, int cursor) {
+    char quote = 0;
+    int start = 0;
+    for (int i = 0; i < cursor; i++) {
+        char c = line[i];
+        if (c == '\\' && quote != '\'' && i + 1 < cursor &&
+            (quote != '"' || strchr("$\x60\"\\\n", line[i + 1]))) {
+            i++;
+        } else if ((c == '\'' || c == '"') && (!quote || c == quote)) {
+            quote = quote ? 0 : c;
+        } else if (!quote && (isspace((unsigned char)c) || strchr("|<>&;", c))) {
+            start = i + 1;
+        }
+    }
+    return start;
+}
+
+static bool complete_path(AutocompleteState *ac, char *line, int *cursor, const char *name, char suffix) {
+    char path[PATH_MAX + 256];
+    int len = snprintf(path, sizeof(path), "%s%s", ac->dir_part, name);
+    if (len < 0 || (size_t)len >= sizeof(path)) return false;
+
+    char completion[MAX_LINE_LEN];
+    size_t used = 0;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        if (used + 4 >= sizeof(completion)) return false;
+        if (*p == '\n') {
+            completion[used++] = '\'';
+            completion[used++] = '\n';
+            completion[used++] = '\'';
+        } else {
+            if (isspace(*p) || strchr("\\'\"$\x60|<>&;*?[](){}!#~", *p))
+                completion[used++] = '\\';
+            completion[used++] = (char)*p;
+        }
+    }
+    if (suffix) completion[used++] = suffix;
+    completion[used] = '\0';
+    return replace_word(line, cursor, ac->word_start, ac->word_end, completion);
+}
+
 /* Complete the word before the cursor or prepare numbered choices for matches. */
 bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, int *cursor, char *hint_out, size_t hint_len) {
-    if (!ac || !line || !cursor || *cursor < 0) return false;
+    if (!ac || !line || !cursor || *cursor < 0 || (size_t)*cursor > strlen(line)) return false;
     autocomplete_reset(ac);
-    if (hint_out) hint_out[0] = '\0';
+    if (hint_out && hint_len) hint_out[0] = '\0';
     if (cwd) strncpy(ac->cwd, cwd, sizeof(ac->cwd) - 1);
 
     int cur = *cursor;
-    int start = cur;
-    while (start > 0 && !isspace((unsigned char)line[start - 1])) {
-        start--;
-    }
-
+    int start = word_start(line, cur);
     ac->word_start = start;
     ac->word_end = cur;
 
-    char word[512];
-    int word_len = cur - start;
-    if (word_len >= (int)sizeof(word)) word_len = sizeof(word) - 1;
+    char word[MAX_LINE_LEN];
+    size_t word_len = (size_t)(cur - start);
+    if (word_len >= sizeof(word)) return false;
     memcpy(word, line + start, word_len);
     word[word_len] = '\0';
+    shell_unquote_word(word);
 
     char search_dir[PATH_MAX];
     char file_prefix[256];
@@ -80,6 +120,7 @@ bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, in
         int dir_len = slash - word + 1;
         strncpy(ac->dir_part, word, dir_len);
         ac->dir_part[dir_len] = '\0';
+        if (strlen(slash + 1) >= sizeof(file_prefix)) return false;
         strncpy(file_prefix, slash + 1, sizeof(file_prefix) - 1);
         file_prefix[sizeof(file_prefix) - 1] = '\0';
 
@@ -90,6 +131,7 @@ bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, in
         }
     } else {
         ac->dir_part[0] = '\0';
+        if (strlen(word) >= sizeof(file_prefix)) return false;
         strncpy(file_prefix, word, sizeof(file_prefix) - 1);
         file_prefix[sizeof(file_prefix) - 1] = '\0';
         strncpy(search_dir, cwd ? cwd : ".", sizeof(search_dir) - 1);
@@ -126,10 +168,7 @@ bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, in
         snprintf(full_entry, sizeof(full_entry), "%s/%s", search_dir, ac->matches[0]);
         bool is_dir = is_directory(full_entry);
 
-        char completion[512];
-        snprintf(completion, sizeof(completion), "%s%s%s", ac->dir_part, ac->matches[0], is_dir ? "/" : " ");
-
-        return replace_word(line, cursor, start, cur, completion);
+        return complete_path(ac, line, cursor, ac->matches[0], is_dir ? '/' : ' ');
     }
 
     /* Multiple matches */
@@ -138,9 +177,7 @@ bool autocomplete_trigger(AutocompleteState *ac, const char *cwd, char *line, in
     int lcp_len = strlen(lcp);
 
     if (lcp_len > prefix_len) {
-        char completion[512];
-        snprintf(completion, sizeof(completion), "%s%s", ac->dir_part, lcp);
-        if (!replace_word(line, cursor, start, cur, completion)) return false;
+        if (!complete_path(ac, line, cursor, lcp, 0)) return false;
         ac->word_end = *cursor;
         strncpy(ac->prefix, lcp, sizeof(ac->prefix) - 1);
     }
@@ -181,9 +218,7 @@ bool autocomplete_handle_key(AutocompleteState *ac, char c, char *line, int *cur
             snprintf(full_entry, sizeof(full_entry), "%s/%s", search_dir, ac->matches[idx]);
             bool is_dir = is_directory(full_entry);
 
-            char completion[512];
-            snprintf(completion, sizeof(completion), "%s%s%s", ac->dir_part, ac->matches[idx], is_dir ? "/" : " ");
-            bool replaced = replace_word(line, cursor, ac->word_start, ac->word_end, completion);
+            bool replaced = complete_path(ac, line, cursor, ac->matches[idx], is_dir ? '/' : ' ');
             ac->is_selecting = false;
             return replaced;
         }

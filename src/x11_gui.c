@@ -662,7 +662,8 @@ static void handle_enter_key(Tab *tab) {
     tab->hist_browse_idx = -1;
     tab->autocomplete.is_selecting = false;
 
-    char *command = trim_whitespace(full_cmd);
+    const char *command = full_cmd;
+    while (isspace((unsigned char)*command)) command++;
     if (!strncmp(command, "bindkey", 7) && (command[7] == '\0' || isspace((unsigned char)command[7]))) {
         char action[128], combo[128], extra;
         char error[256];

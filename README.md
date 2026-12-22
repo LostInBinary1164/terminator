@@ -108,6 +108,18 @@ In process mode, the parent process runs the GUI and each tab is an isolated chi
 ```
 *(Also accepts `useProcess=true` or `-p`)*
 
+### 3. Launch and Foreground Options
+
+Both modes detach by default. After the X11 window starts, the launcher exits
+and the operating system reparents the running GUI. Use `--foreground` to keep
+Terminator attached to the launching shell for debugging. The `--detach` flag
+still works for scripts that pass it explicitly.
+
+```bash
+./terminator --foreground
+./terminator --foreground useProcess=True
+```
+
 In both modes:
 - External commands run in child processes (`fork() + execvp()`).
 - History remains fully shared and synchronized across tabs.

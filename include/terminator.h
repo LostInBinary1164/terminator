@@ -12,6 +12,6 @@
 #include "tab.h"
 #include "x11_gui.h"
 
-#define TERMINATOR_VERSION "1.0.0"
+#define TERMINATOR_VERSION "1.2.1"
 
 #endif /* TERMINATOR_H */
